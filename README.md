@@ -27,6 +27,8 @@ Opengl[维基](https://wikis.khronos.org/opengl/Main_Page)
 
 是的，我坦言，我更喜欢你们把此项目叫做TSA WAS
 
+但及其实际情况中，您不应该让您的副驾驶或AI自己提交到远程仓库
+
 --------------------------
 [本项目的的issues](https://github.com/TransferStation/TransferStation-WhimsicalIdeas/issues)
 

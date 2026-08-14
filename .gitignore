@@ -36,17 +36,14 @@ run-data
 # 我觉得这玩意不应该被追踪
 logs
 # 我觉得提交这个的一定是有大病
+# 技能相关或插件相关的就必须得让git忽略不准上传
 .playwright-mcp
 .slim/deepwork/
-!.slim/deepwork/
-!.slim/deepwork/**
 # BEGIN oh-my-opencode-slim worktrees
 .slim/worktrees/
 .slim/worktrees.json
 # END oh-my-opencode-slim worktrees
 # BEGIN oh-my-opencode-slim worktrees
-!.slim/
-!.slim/worktrees.json
-!.slim/worktrees/
-!.slim/worktrees/**
+.slim/
+.slim/worktrees/**
 # END oh-my-opencode-slim worktrees
