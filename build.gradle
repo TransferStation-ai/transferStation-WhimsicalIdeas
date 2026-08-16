@@ -199,6 +199,9 @@ dependencies {
 
     testImplementation 'org.junit.jupiter:junit-jupiter:5.10.0'
 
+    // NetMusic optional compat - compiled against the release jar (SRG method names)
+    compileOnly files("libs/netmusic-1.5.1-forge+mc1.20.1.jar")
+
 }
 
 tasks.named('test', Test).configure {
