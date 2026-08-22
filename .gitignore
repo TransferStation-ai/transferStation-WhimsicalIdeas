@@ -47,3 +47,4 @@ logs
 .slim/
 .slim/worktrees/**
 # END oh-my-opencode-slim worktrees
+/docs/
