@@ -285,6 +285,18 @@ public class PhysicsBridge {
     /**
      * Perform multiple raycasts and return all hits.
      */
+    public static float[] raycastFirst(float fromX, float fromY, float fromZ,
+                                       float toX, float toY, float toZ) {
+        float[] hitPoint = new float[3];
+        float[] hitNormal = new float[3];
+        boolean hit = raycast(fromX, fromY, fromZ, toX, toY, toZ, hitPoint, hitNormal);
+        if (hit) {
+            return new float[]{hitPoint[0], hitPoint[1], hitPoint[2],
+                    hitNormal[0], hitNormal[1], hitNormal[2]};
+        }
+        return null;
+    }
+
     public static List<float[]> raycastAll(float fromX, float fromY, float fromZ,
                                             float toX, float toY, float toZ) {
         List<float[]> hits = new ArrayList<>();
