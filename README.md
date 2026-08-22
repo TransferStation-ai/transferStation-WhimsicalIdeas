@@ -15,11 +15,13 @@ Opengl[维基](https://wikis.khronos.org/opengl/Main_Page)
 
 本模组做的事情包括
 
-旨在将Garry's Mod中的模型引入Minecraft中
+1.旨在将Garry's Mod中的模型引入Minecraft中
 
-随机 生 物 台 词
+2.随机 生 物 台 词
 
-引入较为硬核的机制
+3.引入较为硬核的机制
+
+4.内置了一个tacz附属也许会独立出去？
 
 那么这么说的话，有人就说了你搞这么多东西，不如自己手搓一个游戏
 
