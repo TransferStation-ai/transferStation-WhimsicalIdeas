@@ -7,7 +7,6 @@ public class ZhongyanShieldSoldierRenderer extends GeoEntityRenderer<ZhongyanShi
     public ZhongyanShieldSoldierRenderer(EntityRendererProvider.Context ctx) {
         super(ctx, new ZhongyanShieldSoldierModel());
         this.shadowRadius = 0.7f;
-        this.widthScale = 0.4f;
-        this.heightScale = 0.4f;
+        withScale(0.4f);
     }
 }

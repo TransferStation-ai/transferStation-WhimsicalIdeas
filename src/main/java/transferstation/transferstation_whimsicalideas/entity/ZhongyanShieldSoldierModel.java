@@ -9,16 +9,16 @@ public class ZhongyanShieldSoldierModel extends GeoModel<ZhongyanShieldSoldierEn
 
     @Override
     public ResourceLocation getModelResource(ZhongyanShieldSoldierEntity animatable) {
-        return new ResourceLocation(MODID, "geckolib/models/zhongyan_shield_soldier");
+        return ResourceLocation.fromNamespaceAndPath(MODID, "geckolib/models/zhongyan_shield_soldier");
     }
 
     @Override
     public ResourceLocation getTextureResource(ZhongyanShieldSoldierEntity animatable) {
-        return new ResourceLocation(MODID, "geckolib/textures/zhongyan_shield_soldier");
+        return ResourceLocation.fromNamespaceAndPath(MODID, "geckolib/textures/zhongyan_shield_soldier");
     }
 
     @Override
     public ResourceLocation getAnimationResource(ZhongyanShieldSoldierEntity animatable) {
-        return new ResourceLocation(MODID, "geckolib/animations/zhongyan_shield_soldier");
+        return ResourceLocation.fromNamespaceAndPath(MODID, "geckolib/animations/zhongyan_shield_soldier");
     }
 }

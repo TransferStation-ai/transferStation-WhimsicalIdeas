@@ -26,10 +26,10 @@ import software.bernie.geckolib.core.object.PlayState;
 import software.bernie.geckolib.util.GeckoLibUtil;
 
 public class ZhongyanShieldSoldierEntity extends PathfinderMob implements GeoEntity {
-    private static final RawAnimation ANIM_IDLE = RawAnimation.begin().loop("animation.zhongyan_shield_soldier.idle");
-    private static final RawAnimation ANIM_WALK = RawAnimation.begin().loop("animation.zhongyan_shield_soldier.walk");
-    private static final RawAnimation ANIM_RUN = RawAnimation.begin().loop("animation.zhongyan_shield_soldier.run");
-    private static final RawAnimation ANIM_SNEAK = RawAnimation.begin().loop("animation.zhongyan_shield_soldier.sneak");
+    private static final RawAnimation ANIM_IDLE = RawAnimation.begin().thenPlay("animation.zhongyan_shield_soldier.idle");
+    private static final RawAnimation ANIM_WALK = RawAnimation.begin().thenPlay("animation.zhongyan_shield_soldier.walk");
+    private static final RawAnimation ANIM_RUN = RawAnimation.begin().thenPlay("animation.zhongyan_shield_soldier.run");
+    private static final RawAnimation ANIM_SNEAK = RawAnimation.begin().thenPlay("animation.zhongyan_shield_soldier.sneak");
     private static final RawAnimation ANIM_DEATH = RawAnimation.begin().thenPlay("animation.zhongyan_shield_soldier.death");
     private static final RawAnimation ANIM_ATTACKED = RawAnimation.begin().thenPlay("animation.zhongyan_shield_soldier.attacked");
 
