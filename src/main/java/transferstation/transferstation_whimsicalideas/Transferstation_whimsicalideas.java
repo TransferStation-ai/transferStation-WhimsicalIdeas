@@ -248,6 +248,7 @@ public class Transferstation_whimsicalideas {
                     transferstation.transferstation_whimsicalideas.client.model.PhysicsBridge.tryInitializeLater();
                 }
                 transferstation.transferstation_whimsicalideas.client.physics.PhysicsSimulationManager.tick();
+                transferstation.transferstation_whimsicalideas.client.audio.ApplePhoneAudio.tick();
             }
         }
 

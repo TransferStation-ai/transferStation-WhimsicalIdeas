@@ -6,6 +6,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.MobCategory;
+import net.minecraft.sounds.SoundEvent;
 import net.minecraft.world.item.CreativeModeTab;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -16,6 +17,7 @@ import net.minecraftforge.registries.ForgeRegistries;
 import net.minecraftforge.registries.RegistryObject;
 import org.jetbrains.annotations.NotNull;
 import org.slf4j.Logger;
+import transferstation.transferstation_whimsicalideas.item.ApplePhoneItem;
 import transferstation.transferstation_whimsicalideas.item.AttachmentItem;
 
 import java.io.IOException;
@@ -35,6 +37,14 @@ public class NpcModelRegistry {
             DeferredRegister.create(ForgeRegistries.ENTITY_TYPES, "transferstation_whimsicalideas");
     private static final DeferredRegister<Item> ITEMS =
             DeferredRegister.create(ForgeRegistries.ITEMS, "transferstation_whimsicalideas");
+    private static final DeferredRegister<SoundEvent> SOUNDS =
+            DeferredRegister.create(ForgeRegistries.SOUND_EVENTS, "transferstation_whimsicalideas");
+    public static final RegistryObject<Item> APPLE_PHONE =
+            ITEMS.register("apple_phone", () -> new ApplePhoneItem(new Item.Properties().stacksTo(1)));
+    public static final RegistryObject<SoundEvent> APPLE_PHONE_SOUND =
+            SOUNDS.register("apple_phone", () ->
+                    SoundEvent.createVariableRangeEvent(
+                            net.minecraft.resources.ResourceLocation.fromNamespaceAndPath("transferstation_whimsicalideas", "apple_phone")));
     private static final ConcurrentHashMap<String, RegistryObject<EntityType<?>>> registeredNpcs = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, RegistryObject<Item>> spawnEggs = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, RegistryObject<Item>> attachmentItems = new ConcurrentHashMap<>();
@@ -68,12 +78,16 @@ public class NpcModelRegistry {
                                 output.accept(att.get());
                             }
                         }
+                        if (APPLE_PHONE.isPresent()) {
+                            output.accept(APPLE_PHONE.get());
+                        }
                     })
                     .build());
 
     public static void register(IEventBus bus) {
         ENTITY_TYPES.register(bus);
         ITEMS.register(bus);
+        SOUNDS.register(bus);
         CREATIVE_MODE_TABS.register(bus);
 
         NPC_RAGDOLL = ENTITY_TYPES.register("npc_ragdoll", () ->

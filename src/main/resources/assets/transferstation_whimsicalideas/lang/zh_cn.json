@@ -6,7 +6,6 @@
     "key.transferstation_whimsicalideas.model_editor": "打开 3D 模型编辑器",
     "key.transferstation_whimsicalideas.anim_editor": "打开 3D 动画编辑器",
     "key.transferstation_whimsicalideas.model_debug": "打开模型调试界面",
-
     "gui.transferstation_whimsicalideas.model_selection": "GMOD 模型选择",
     "gui.transferstation_whimsicalideas.player_on": "玩家: 开",
     "gui.transferstation_whimsicalideas.player_off": "玩家: 关",
@@ -19,7 +18,6 @@
     "gui.transferstation_whimsicalideas.page_info": "%d/%d",
     "gui.transferstation_whimsicalideas.prev_page": "<",
     "gui.transferstation_whimsicalideas.next_page": ">",
-
     "gui.transferstation_whimsicalideas.ai_provider_config": "AI 提供商配置",
     "gui.transferstation_whimsicalideas.back": "< 返回",
     "gui.transferstation_whimsicalideas.test_connection": "测试连接",
@@ -42,16 +40,13 @@
     "gui.transferstation_whimsicalideas.test_success": "连接成功！（HTTP 200）",
     "gui.transferstation_whimsicalideas.test_server_error": "服务器返回 HTTP %d",
     "gui.transferstation_whimsicalideas.test_failed": "连接失败：%s",
-
     "gui.transferstation_whimsicalideas.expression_wheel": "表情轮盘",
     "gui.transferstation_whimsicalideas.active_morph": "当前表情：%s",
     "gui.transferstation_whimsicalideas.no_morphs": "CustomMorph/ 目录中没有找到表情文件",
-
     "message.transferstation_whimsicalideas.morph_applied": "已应用表情：%s",
     "message.transferstation_whimsicalideas.morph_cleared": "表情已清除",
     "message.transferstation_whimsicalideas.physics_enabled": "§e[物理] §a已启用",
     "message.transferstation_whimsicalideas.physics_disabled": "§e[物理] §c已禁用",
-
     "command.transferstation_whimsicalideas.model_not_found": "未找到模型：%s",
     "command.transferstation_whimsicalideas.model_not_registered": "模型未注册：%s",
     "command.transferstation_whimsicalideas.spawned": "已生成 NPC，模型：%s",
@@ -76,7 +71,6 @@
     "command.transferstation_whimsicalideas.info_mood": "心情：%s",
     "command.transferstation_whimsicalideas.info_kills": "击杀数：%d",
     "command.transferstation_whimsicalideas.info_deaths": "死亡数：%d",
-
     "notification.transferstation_whimsicalideas.loading_model": "正在加载模型",
     "notification.transferstation_whimsicalideas.model_loaded": "模型已加载：%s",
     "notification.transferstation_whimsicalideas.mesh_info": "%d 个网格，%d 个三角形",
@@ -84,29 +78,24 @@
     "notification.transferstation_whimsicalideas.error_format": "%s：%s",
     "notification.transferstation_whimsicalideas.npc_spawned": "NPC 已生成",
     "notification.transferstation_whimsicalideas.model_name": "模型：%s",
-
     "npc.transferstation_whimsicalideas.mood.happy": "看起来很高兴见到你",
     "npc.transferstation_whimsicalideas.mood.angry": "似乎很不高兴",
     "npc.transferstation_whimsicalideas.mood.scared": "看起来很害怕",
     "npc.transferstation_whimsicalideas.mood.neutral": "看起来很平静",
     "npc.transferstation_whimsicalideas.mood.unknown": "未知心情",
-
     "npc.transferstation_whimsicalideas.chat.disabled": "我现在不能说话。",
     "npc.transferstation_whimsicalideas.chat.fallback": "我不知道该说什么。",
     "npc.transferstation_whimsicalideas.chat.error": "抱歉，我现在无法思考……",
     "npc.transferstation_whimsicalideas.chat.foggy": "我的大脑一片模糊……",
-
     "npc.transferstation_whimsicalideas.owner": "主人：%s...",
     "npc.transferstation_whimsicalideas.no_owner": "无主人",
     "npc.transferstation_whimsicalideas.npc_chat_prefix": "§e%s§r：%s",
     "npc.transferstation_whimsicalideas.npc_info": "§7%s | 好感度：%.0f | 忠诚度：%.0f",
-
     "itemGroup.transferstation_whimsicalideas": "奇思妙想 NPC",
     "item.transferstation_whimsicalideas.npc_ragdoll_spawn_egg": "NPC 布娃娃生成蛋",
     "item.transferstation_whimsicalideas.npc_ragdoll_spawn_egg.tooltip": "生成该模型的物理布娃娃",
     "item.transferstation_whimsicalideas.npc_spawn_egg": "%s NPC 生成蛋",
     "tooltip.transferstation_whimsicalideas.attachment_item": "附件物品",
-
     "gui.transferstation_whimsicalideas.model_editor": "3D 模型编辑器",
     "gui.transferstation_whimsicalideas.anim_editor": "3D 动画编辑器",
     "gui.transferstation_whimsicalideas.debug": "调试",
@@ -140,7 +129,6 @@
     "gui.transferstation_whimsicalideas.editor_reset_done": "已重置覆盖",
     "gui.transferstation_whimsicalideas.editor_no_bone": "请先选择一个骨骼",
     "gui.transferstation_whimsicalideas.editor_no_morph": "请先选择一个表情",
-
     "hud.transferstation_whimsicalideas.fracture": "§4[骨折]",
     "hud.transferstation_whimsicalideas.bleeding": "§c[流血]",
     "hud.transferstation_whimsicalideas.arrow_embedded": "§6[箭矢嵌入]",
@@ -151,7 +139,6 @@
     "gui.transferstation_whimsicalideas.npc_chat.typing": "%s 正在输入...",
     "gui.transferstation_whimsicalideas.provider": "提供商",
     "gui.transferstation_whimsicalideas.model": "模型名称",
-
     "gui.transferstation_whimsicalideas.voice_section": "语音输入",
     "gui.transferstation_whimsicalideas.voice_enabled": "语音输入：已启用",
     "gui.transferstation_whimsicalideas.voice_disabled": "语音输入：已禁用",
@@ -164,11 +151,12 @@
     "gui.transferstation_whimsicalideas.voice_test_recording": "录音中... 点击停止",
     "gui.transferstation_whimsicalideas.voice_test_done": "麦克风测试完成",
     "gui.transferstation_whimsicalideas.voice_test_received": "已收到 %d 字节音频数据",
-
     "command.transferstation_whimsicalideas.export.usage": "/exportmodel <包名> [格式] [输出路径]",
     "command.transferstation_whimsicalideas.export.started": "§7正在导出模型 '%s' 为 %s 格式...",
     "command.transferstation_whimsicalideas.export.success": "§a导出成功：%s",
     "command.transferstation_whimsicalideas.export.failed": "§c导出失败：%s",
     "command.transferstation_whimsicalideas.export.not_found": "§c未找到模型包：%s",
-    "command.transferstation_whimsicalideas.export.no_models": "§c模型包 %s 中没有可导出的模型文件"
+    "command.transferstation_whimsicalideas.export.no_models": "§c模型包 %s 中没有可导出的模型文件",
+    "item.transferstation_whimsicalideas.apple_phone": "苹果手机",
+    "subtitle.transferstation_whimsicalideas.apple_phone": "苹果手机播放音乐"
 }
