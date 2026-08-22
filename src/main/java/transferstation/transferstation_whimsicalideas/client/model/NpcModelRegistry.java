@@ -19,6 +19,7 @@ import org.jetbrains.annotations.NotNull;
 import org.slf4j.Logger;
 import transferstation.transferstation_whimsicalideas.item.ApplePhoneItem;
 import transferstation.transferstation_whimsicalideas.item.AttachmentItem;
+import transferstation.transferstation_whimsicalideas.entity.ZhongyanShieldSoldierEntity;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -52,6 +53,8 @@ public class NpcModelRegistry {
     private static final List<String> availableModels = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     private static RegistryObject<EntityType<NpcRagdoll>> NPC_RAGDOLL;
+
+    public static RegistryObject<EntityType<ZhongyanShieldSoldierEntity>> ZHONGYAN_SHIELD_SOLDIER;
 
     private static final DeferredRegister<CreativeModeTab> CREATIVE_MODE_TABS =
             DeferredRegister.create(Registries.CREATIVE_MODE_TAB, "transferstation_whimsicalideas");
@@ -97,7 +100,17 @@ public class NpcModelRegistry {
                         .build("npc_ragdoll")
         );
 
+        ZHONGYAN_SHIELD_SOLDIER = ENTITY_TYPES.register("zhongyan_shield_soldier", () ->
+                EntityType.Builder.<ZhongyanShieldSoldierEntity>of(ZhongyanShieldSoldierEntity::new, MobCategory.CREATURE)
+                        .sized(0.8f, 2.0f)
+                        .clientTrackingRange(8)
+                        .build("zhongyan_shield_soldier")
+        );
+
         ITEMS.register("npc_ragdoll_spawn_egg", NpcModelRegistry::createRagdollSpawnEgg);
+
+        ITEMS.register("zhongyan_shield_soldier_spawn_egg", () ->
+                new ForgeSpawnEggItem(() -> (EntityType<? extends Mob>) ZHONGYAN_SHIELD_SOLDIER.get(), 0x4040A0, 0x8080C0, new Item.Properties()));
     }
 
     @SuppressWarnings("unchecked")

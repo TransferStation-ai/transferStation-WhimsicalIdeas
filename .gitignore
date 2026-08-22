@@ -48,3 +48,4 @@ logs
 .slim/worktrees/**
 # END oh-my-opencode-slim worktrees
 /docs/
+/.project

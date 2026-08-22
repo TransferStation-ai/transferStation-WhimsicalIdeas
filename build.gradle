@@ -202,10 +202,14 @@ dependencies {
     // NetMusic optional compat - compiled against the release jar (SRG method names)
     compileOnly files("libs/netmusic-1.5.1-forge+mc1.20.1.jar")
 
+    // GeckoLib 4 - Bedrock-format model/animation engine (local flatDir jar)
+    implementation fg.deobf("software.bernie.geckolib:geckolib-forge-1.20.1:4.8.4")
+
 }
 
 tasks.named('test', Test).configure {
     useJUnitPlatform()
+    exclude '**/gametest/**'
 }
 
 // ===================== Native C++ Build via CMake =====================

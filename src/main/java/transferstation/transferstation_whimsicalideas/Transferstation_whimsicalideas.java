@@ -31,8 +31,11 @@ import transferstation.transferstation_whimsicalideas.client.renderer.NpcRagdoll
 import transferstation.transferstation_whimsicalideas.client.voice.VoiceCaptureService;
 import transferstation.transferstation_whimsicalideas.client.voice.VoiceConfig;
 import transferstation.transferstation_whimsicalideas.client.voice.VoskSttEngine;
+import transferstation.transferstation_whimsicalideas.entity.ZhongyanShieldSoldierEntity;
+import transferstation.transferstation_whimsicalideas.entity.ZhongyanShieldSoldierRenderer;
 import transferstation.transferstation_whimsicalideas.event.FractureHandler;
 import transferstation.transferstation_whimsicalideas.event.InjuryEventHandler;
+import software.bernie.geckolib.GeckoLib;
 
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
@@ -56,6 +59,8 @@ public class Transferstation_whimsicalideas {
         // Register built-in Valve NPC entities from the bundled registry JSON.
         // Must happen in the constructor while DeferredRegister is still unfrozen.
         registerBuiltinValveNpcs();
+
+        GeckoLib.initialize();
 
         net.minecraftforge.fml.ModLoadingContext.get().registerConfig(
                 ModConfig.Type.COMMON, Config.SPEC, MODID + "-common.toml");
@@ -107,6 +112,9 @@ public class Transferstation_whimsicalideas {
     private void onEntityAttributeCreation(EntityAttributeCreationEvent event) {
         for (var entry : NpcModelRegistry.getRegisteredNpcs().entrySet()) {
             event.put((EntityType<? extends LivingEntity>) entry.getValue().get(), NpcEntity.createAttributes().build());
+        }
+        if (NpcModelRegistry.ZHONGYAN_SHIELD_SOLDIER.isPresent()) {
+            event.put(NpcModelRegistry.ZHONGYAN_SHIELD_SOLDIER.get(), ZhongyanShieldSoldierEntity.createAttributes().build());
         }
     }
 
@@ -189,6 +197,13 @@ public class Transferstation_whimsicalideas {
                 event.registerEntityRenderer(
                         NpcModelRegistry.getNpcRagdollType(),
                         NpcRagdollRenderer::new
+                );
+            }
+
+            if (NpcModelRegistry.ZHONGYAN_SHIELD_SOLDIER.isPresent()) {
+                event.registerEntityRenderer(
+                        NpcModelRegistry.ZHONGYAN_SHIELD_SOLDIER.get(),
+                        ZhongyanShieldSoldierRenderer::new
                 );
             }
         }
