@@ -97,6 +97,10 @@ public class PhysicsSimulationManager {
                 sim.stepSimulation(deltaTime);
             }
         }
+
+        // Tick physics objects and player interaction
+        PhysicsObjectManager.tick();
+        PlayerPhysicsInteraction.tick();
     }
 
     public static void cleanup() {
