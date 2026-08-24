@@ -1,0 +1,107 @@
+{
+	"spec": 2,
+	"metadata": {
+		"name": "模块化-盾兵",
+		"tips": "该模型的基础功能已经制作完毕\n模型替换：中号盾牌\n以下是世界线介绍\n我们很难找到模块化是怎么让每一个士兵都如此之强的办法\n拥有单手举中号盾牌的恐怖力量\n随着时间的推移，模块化已经不满足于在单位上面加新的东西他们把大手伸进了士兵本身虽说是这样但是士兵的单体作战能力已经非常恐怖移动速度为10米/每分钟甚至可以携带着重型盾牌到处跑也丝毫不会影响移动速度",
+		"license": {
+			"type": "CC 0"
+		},
+		"authors": [
+			{
+				"name": "9527不想搞建筑",
+				"role": "9527",
+				"avatar": "avatar/b_a7885165194e47519ce9ac0669e22ea9.jpg",
+				"comment": "不想搞太麻烦的东西"
+			},
+			{
+				"name": "原原本本空空",
+				"avatar": "avatar/b_49311ea00bf224bcc09229741f877073.jpg",
+				"role": "细化与部分材质"
+			}
+		],
+		"link": {
+			"home": "https://modrinth.com/mod/yes-steve-model",
+			"donate": "https://afdian.com/a/ysmmod"
+		}
+	},
+	"properties": {
+		"height_scale": 0.7,
+		"width_scale": 0.7,
+		"extra_animation": {
+			"空白动画": "#衣柜",
+			"#我们需要更多的神经动画": "舞蹈动画"
+		},
+		"extra_animation_buttons": [
+			{
+				"id": "衣柜",
+				"name": "衣柜",
+				"config_forms": [
+					{
+						"type": "radio",
+						"title": "布知道",
+						"description": "不知道",
+						"value": "v.red_bow_headdress",
+						"labels": {
+							"原皮": "v.red_bow_headdress=0",
+							"女仆": "v.red_bow_headdress=1"
+						}
+					}
+				]
+			}
+		],
+		"preview_animation": "gui",
+		"disable_preview_rotation": true,
+		"gui_no_lighting": false,
+		"gui_foreground": "textures/gui/foreground.png",
+		"gui_background": "textures/gui/background.png",
+		"default_texture": "default",
+		"render_layers_first": false,
+		"free": true,
+		"all_cutout": false,
+		"extra_animation_classify": [
+			{
+				"id": "我们需要更多的神经动画",
+				"extra_animation": {
+					"只是在....发神经": "发神经",
+					"橙色正义": "马桶人一败涂地",
+					"你的模型没有力气": "就有力气",
+					"神秘电摇": "",
+					"雷霆站立": "",
+					"赤10的小区": "",
+					"可是这真的很神圣": "",
+					"不要摇": "不要再摇了🥵",
+					"狐狸瑶": "",
+					"长官虎视眈眈": "",
+					"电摇": "",
+					"控制！": ""
+				}
+			}
+		]
+	},
+	"files": {
+		"player": {
+			"model": {
+				"main": "models/main.json",
+				"arm": "models/arm.json"
+			},
+			"animation": {
+				"main": "animations/main.animation.json",
+				"arm": "animations/arm.animation.json",
+				"extra": "animations/extra.animation.json",
+				"tac": "animations/tac.animation.json",
+				"carryon": "animations/carryon.animation.json",
+				"parcool": "animations/parcool.animation.json",
+				"swem": "animations/swem.animation.json",
+				"slashblade": "animations/slashblade.animation.json",
+				"tlm": "animations/tlm.animation.json",
+				"fp_arm": "animations/fp.arm.animation.json"
+			},
+			"animation_controllers": ["controller/main.animation_controllers.json"],
+			"texture": [
+				{
+					"uv": "textures/default.png"
+				}
+			]
+		}
+	}
+}
