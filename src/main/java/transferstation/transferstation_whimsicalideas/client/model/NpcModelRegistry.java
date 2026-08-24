@@ -20,6 +20,7 @@ import org.slf4j.Logger;
 import transferstation.transferstation_whimsicalideas.item.ApplePhoneItem;
 import transferstation.transferstation_whimsicalideas.item.AttachmentItem;
 import transferstation.transferstation_whimsicalideas.entity.ZhongyanShieldSoldierEntity;
+import transferstation.transferstation_whimsicalideas.entity.ZhongyanShieldSoldierMaidEntity;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -53,8 +54,10 @@ public class NpcModelRegistry {
     private static final List<String> availableModels = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     private static RegistryObject<EntityType<NpcRagdoll>> NPC_RAGDOLL;
+    private static RegistryObject<EntityType<transferstation.transferstation_whimsicalideas.client.physics.PhysicsObject>> PHYSICS_OBJECT;
 
     public static RegistryObject<EntityType<ZhongyanShieldSoldierEntity>> ZHONGYAN_SHIELD_SOLDIER;
+    public static RegistryObject<EntityType<ZhongyanShieldSoldierMaidEntity>> ZHONGYAN_SHIELD_SOLDIER_MAID;
 
     private static final DeferredRegister<CreativeModeTab> CREATIVE_MODE_TABS =
             DeferredRegister.create(Registries.CREATIVE_MODE_TAB, "transferstation_whimsicalideas");
@@ -100,6 +103,11 @@ public class NpcModelRegistry {
                         .build("npc_ragdoll")
         );
 
+        PHYSICS_OBJECT = ENTITY_TYPES.register("physics_object", () ->
+                transferstation.transferstation_whimsicalideas.client.physics.PhysicsObject.createEntityType()
+                        .build("physics_object")
+        );
+
         ZHONGYAN_SHIELD_SOLDIER = ENTITY_TYPES.register("zhongyan_shield_soldier", () ->
                 EntityType.Builder.<ZhongyanShieldSoldierEntity>of(ZhongyanShieldSoldierEntity::new, MobCategory.CREATURE)
                         .sized(0.8f, 2.0f)
@@ -107,10 +115,22 @@ public class NpcModelRegistry {
                         .build("zhongyan_shield_soldier")
         );
 
+        ZHONGYAN_SHIELD_SOLDIER_MAID = ENTITY_TYPES.register("zhongyan_shield_soldier_maid", () ->
+                EntityType.Builder.<ZhongyanShieldSoldierMaidEntity>of(ZhongyanShieldSoldierMaidEntity::new, MobCategory.CREATURE)
+                        .sized(0.8f, 2.0f)
+                        .clientTrackingRange(8)
+                        .build("zhongyan_shield_soldier_maid")
+        );
+
         ITEMS.register("npc_ragdoll_spawn_egg", NpcModelRegistry::createRagdollSpawnEgg);
 
-        ITEMS.register("zhongyan_shield_soldier_spawn_egg", () ->
+        RegistryObject<Item> zhongyanShieldSoldierEgg = ITEMS.register("zhongyan_shield_soldier_spawn_egg", () ->
                 new ForgeSpawnEggItem(() -> (EntityType<? extends Mob>) ZHONGYAN_SHIELD_SOLDIER.get(), 0x4040A0, 0x8080C0, new Item.Properties()));
+        spawnEggs.put("zhongyan_shield_soldier", zhongyanShieldSoldierEgg);
+
+        RegistryObject<Item> zhongyanShieldSoldierMaidEgg = ITEMS.register("zhongyan_shield_soldier_maid_spawn_egg", () ->
+                new ForgeSpawnEggItem(() -> (EntityType<? extends Mob>) ZHONGYAN_SHIELD_SOLDIER_MAID.get(), 0x808080, 0x404040, new Item.Properties()));
+        spawnEggs.put("zhongyan_shield_soldier_maid", zhongyanShieldSoldierMaidEgg);
     }
 
     @SuppressWarnings("unchecked")
@@ -309,6 +329,10 @@ public class NpcModelRegistry {
 
     public static EntityType<NpcRagdoll> getNpcRagdollType() {
         return NPC_RAGDOLL != null ? NPC_RAGDOLL.get() : null;
+    }
+
+    public static EntityType<transferstation.transferstation_whimsicalideas.client.physics.PhysicsObject> getPhysicsObjectType() {
+        return PHYSICS_OBJECT != null ? PHYSICS_OBJECT.get() : null;
     }
 
     public static List<String> getAvailableModels() {
