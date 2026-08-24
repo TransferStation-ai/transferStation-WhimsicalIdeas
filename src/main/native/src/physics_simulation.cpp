@@ -899,10 +899,11 @@ void PhysicsSimulation::stepSimulation(float deltaTime) {
                 body.rotation.z + dq.z * 0.5f * subDt,
                 body.rotation.w + dq.w * 0.5f * subDt));
 
-            float damping = 1.0f - (0.01f * subDt * 60.0f);
-            if (damping < 0) damping = 0;
-            body.velocity = vec3Scale(body.velocity, damping);
-            body.angularVelocity = vec3Scale(body.angularVelocity, 0.99f);
+            // Apply per-body damping (exponential decay per substep)
+            float linearDampingFactor = std::exp(-body.linearDamping * subDt * 60.0f);
+            float angularDampingFactor = std::exp(-body.angularDamping * subDt * 60.0f);
+            body.velocity = vec3Scale(body.velocity, linearDampingFactor);
+            body.angularVelocity = vec3Scale(body.angularVelocity, angularDampingFactor);
 
             if (body.position.y < -100.0f) {
                 body.position.y = 100.0f;
@@ -1273,4 +1274,53 @@ bool PhysicsSimulation::sphereCast(const Vec3& from, const Vec3& to, float radiu
     }
 
     return hit;
+}
+
+void PhysicsSimulation::setDamping(uint64_t id, float linearDamping, float angularDamping) {
+    auto it = s_rigidBodies.find(id);
+    if (it != s_rigidBodies.end()) {
+        it->second.linearDamping = std::max(0.0f, std::min(1.0f, linearDamping));
+        it->second.angularDamping = std::max(0.0f, std::min(1.0f, angularDamping));
+    }
+}
+
+void PhysicsSimulation::setMass(uint64_t id, float mass) {
+    auto it = s_rigidBodies.find(id);
+    if (it != s_rigidBodies.end() && !it->second.isStatic) {
+        it->second.mass = std::max(0.0f, mass);
+        auto shapeIt = s_bodyShapeMap.find(id);
+        if (shapeIt != s_bodyShapeMap.end()) {
+            auto shapeIt2 = s_collisionShapes.find(shapeIt->second);
+            if (shapeIt2 != s_collisionShapes.end()) {
+                computeInverseInertia(it->second, shapeIt2->second);
+            }
+        }
+    }
+}
+
+void PhysicsSimulation::setActivationState(uint64_t id, bool active) {
+    auto it = s_rigidBodies.find(id);
+    if (it != s_rigidBodies.end()) {
+        it->second.isActive = active;
+        if (!active) {
+            it->second.velocity = Vec3(0, 0, 0);
+            it->second.angularVelocity = Vec3(0, 0, 0);
+        }
+    }
+}
+
+PhysicsSimulation::Vec3 PhysicsSimulation::getVelocity(uint64_t id) {
+    auto it = s_rigidBodies.find(id);
+    if (it != s_rigidBodies.end()) {
+        return it->second.velocity;
+    }
+    return Vec3(0, 0, 0);
+}
+
+float PhysicsSimulation::getMass(uint64_t id) {
+    auto it = s_rigidBodies.find(id);
+    if (it != s_rigidBodies.end()) {
+        return it->second.mass;
+    }
+    return 0.0f;
 }

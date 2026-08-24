@@ -131,7 +131,7 @@ public class PhysicsBridge {
      */
     public static void updateAllSpatialEntries() {
         if (!available) return;
-        for (Long bodyId : bodyTags.keySet()) {
+        for (Long bodyId : new java.util.ArrayList<>(bodyTags.keySet())) {
             Integer shapeType = bodyShapeTypes.get(bodyId);
             float[] shapeParam = bodyShapeParams.get(bodyId);
             if (shapeType != null && shapeParam != null) {
@@ -146,7 +146,7 @@ public class PhysicsBridge {
     public static void updateTriggerVolumes() {
         if (!available) return;
         for (TriggerVolume vol : triggerVolumes) {
-            for (Long bodyId : bodyTags.keySet()) {
+            for (Long bodyId : new java.util.ArrayList<>(bodyTags.keySet())) {
                 float[] pos = getPosition(bodyId);
                 if (pos != null) {
                     vol.updateBody(bodyId, new Vector3f(pos[0], pos[1], pos[2]));

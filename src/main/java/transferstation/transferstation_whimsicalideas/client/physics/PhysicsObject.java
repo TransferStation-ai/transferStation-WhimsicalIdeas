@@ -147,6 +147,18 @@ public class PhysicsObject extends Entity {
         return this.material;
     }
 
+    public static EntityDataAccessor<String> getObjectTypeData() {
+        return DATA_OBJECT_TYPE;
+    }
+
+    public static EntityDataAccessor<Boolean> getIsStaticData() {
+        return DATA_IS_STATIC;
+    }
+
+    public static EntityDataAccessor<String> getMaterialData() {
+        return DATA_MATERIAL;
+    }
+
     @Override
     public void remove(RemovalReason reason) {
         if (this.bodyId != -1 && PhysicsBridge.isAvailable()) {

@@ -243,7 +243,20 @@ public class AnimationProcessor {
             }
         }
 
-        // 4c. Apply mixed deltas on top of bind pose
+        // 4c. Breathing overlay layer: always active for living entities
+        AnimationLayers.LayerState breathing = AnimationLayers.getBreathingLayer(entity);
+        if (breathing != null && breathing.anim != null) {
+            float layerWeight = AnimationLayers.fadeWeight(breathing) * breathing.weight;
+            Map<Integer, float[]> breathingDeltas = sampleAnimationDeltas(entity, breathing.anim, modelData, partialTicks);
+            for (Map.Entry<Integer, float[]> entry : breathingDeltas.entrySet()) {
+                int boneIdx = entry.getKey();
+                String boneName = modelData.bones.get(boneIdx).name();
+                if (AnimationLayers.isMaskedOut(entity, AnimationLayers.BREATHING, boneName)) continue;
+                deltas.compute(boneIdx, (k, base) -> blendDeltas(Objects.requireNonNullElseGet(base, AnimationProcessor::toIdentityDelta), entry.getValue(), layerWeight));
+            }
+        }
+
+        // 4d. Apply mixed deltas on top of bind pose
         for (Map.Entry<Integer, float[]> entry : deltas.entrySet()) {
             org.joml.Matrix4f bindPose = new org.joml.Matrix4f();
             bindPose.set(localTransforms[entry.getKey()]);
@@ -774,5 +787,41 @@ public class AnimationProcessor {
         AnimationEventSystem.clearAll();
         BoneTransformCache.clear();
         LOGGER.info("[AnimationProcessor] Cleared all animations");
+    }
+
+    /**
+     * 创建程序化呼吸动画。
+     * 呼吸动画：周期性地让胸腔/脊柱骨骼轻微上下移动和缩放。
+     * 不需要外部文件，纯代码生成。
+     */
+    public static AnimationData createBreathingAnimation() {
+        String name = "breathing";
+        // 约 4 秒一个呼吸周期（吸气 2s，呼气 2s），30fps -> 120 帧
+        float fps = 30.0f;
+        int frameCount = 120;
+        AnimationData anim = new AnimationData(name, fps, frameCount, true);
+
+        // 脊柱/胸部骨骼的呼吸关键帧
+        // 使用相对变换：平移 Y 轴 + 缩放 Z 轴模拟胸廓扩张
+        String[] breathingBones = {
+            "spine", "spine1", "spine2", "chest", "upper_chest", "neck"
+        };
+
+        for (String boneName : breathingBones) {
+            AnimationData.AnimationTrack track = new AnimationData.AnimationTrack(boneName);
+
+            // 关键帧：吸气峰值 (frame 30), 呼气峰值 (frame 90), 回到静止 (frame 0/120)
+            // 平移：Y 轴微微上下浮动 (约 ±0.015 单位)
+            // 缩放：Z 轴微微缩放模拟胸廓前后扩张 (约 ±1.5%)
+            track.addKeyFrame(new AnimationData.KeyFrame(0, new float[]{0, 0, 0}, new float[]{0, 0, 0, 1}, new float[]{1, 1, 1}));
+            track.addKeyFrame(new AnimationData.KeyFrame(30, new float[]{0, 0.015f, 0}, new float[]{0, 0, 0, 1}, new float[]{1.015f, 1.015f, 1.015f}));
+            track.addKeyFrame(new AnimationData.KeyFrame(60, new float[]{0, 0, 0}, new float[]{0, 0, 0, 1}, new float[]{1, 1, 1}));
+            track.addKeyFrame(new AnimationData.KeyFrame(90, new float[]{0, -0.01f, 0}, new float[]{0, 0, 0, 1}, new float[]{0.985f, 0.985f, 0.985f}));
+            track.addKeyFrame(new AnimationData.KeyFrame(120, new float[]{0, 0, 0}, new float[]{0, 0, 0, 1}, new float[]{1, 1, 1}));
+
+            anim.addTrack(track);
+        }
+
+        return anim;
     }
 }

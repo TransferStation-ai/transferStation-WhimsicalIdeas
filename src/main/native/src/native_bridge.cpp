@@ -984,4 +984,47 @@ Java_transferstation_transferstation_1whimsicalideas_client_model_PhysicsBridge_
     return PhysicsSimulation::isBodyGrounded(static_cast<uint64_t>(id)) ? JNI_TRUE : JNI_FALSE;
 }
 
+// ===================== Missing PhysicsBridge JNI =====================
+
+JNIEXPORT void JNICALL
+Java_transferstation_transferstation_1whimsicalideas_client_model_PhysicsBridge_nativeSetDamping(
+    JNIEnv* env, jclass, jlong id, jfloat linearDamping, jfloat angularDamping)
+{
+    PhysicsSimulation::setDamping(static_cast<uint64_t>(id), linearDamping, angularDamping);
+}
+
+JNIEXPORT void JNICALL
+Java_transferstation_transferstation_1whimsicalideas_client_model_PhysicsBridge_nativeSetMass(
+    JNIEnv* env, jclass, jlong id, jfloat mass)
+{
+    PhysicsSimulation::setMass(static_cast<uint64_t>(id), mass);
+}
+
+JNIEXPORT void JNICALL
+Java_transferstation_transferstation_1whimsicalideas_client_model_PhysicsBridge_nativeSetActivationState(
+    JNIEnv* env, jclass, jlong id, jboolean active)
+{
+    PhysicsSimulation::setActivationState(static_cast<uint64_t>(id), active);
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_transferstation_transferstation_1whimsicalideas_client_model_PhysicsBridge_nativeGetVelocity(
+    JNIEnv* env, jclass, jlong id)
+{
+    PhysicsSimulation::Vec3 vel = PhysicsSimulation::getVelocity(static_cast<uint64_t>(id));
+    jfloatArray result = env->NewFloatArray(3);
+    if (result) {
+        jfloat out[3] = { vel.x, vel.y, vel.z };
+        env->SetFloatArrayRegion(result, 0, 3, out);
+    }
+    return result;
+}
+
+JNIEXPORT jfloat JNICALL
+Java_transferstation_transferstation_1whimsicalideas_client_model_PhysicsBridge_nativeGetMass(
+    JNIEnv* env, jclass, jlong id)
+{
+    return PhysicsSimulation::getMass(static_cast<uint64_t>(id));
+}
+
 } // extern "C"

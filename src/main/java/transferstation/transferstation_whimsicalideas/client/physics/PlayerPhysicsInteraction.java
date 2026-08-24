@@ -6,14 +6,14 @@ import net.minecraft.world.phys.Vec3;
 
 import transferstation.transferstation_whimsicalideas.client.model.PhysicsBridge;
 
-import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class PlayerPhysicsInteraction {
     private static final double REACH_DISTANCE = 5.0;
     private static final float PUSH_FORCE = 10.0f;
-    private static final Map<UUID, PhysicsObject> heldObjects = new HashMap<>();
+    private static final Map<UUID, PhysicsObject> heldObjects = new ConcurrentHashMap<>();
 
     public static PhysicsObject raycastToPhysicsObject(Player player, double reach) {
         Level level = player.level();

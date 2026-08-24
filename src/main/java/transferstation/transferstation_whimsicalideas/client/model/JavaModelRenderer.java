@@ -161,6 +161,12 @@ public class JavaModelRenderer {
         float mdlScale = data.modelScale;
         poseStack.scale(mdlScale, mdlScale, mdlScale);
 
+        // Breathing animation
+        float breathingPhase = ((entity.tickCount + (float)entity.getDeltaMovement().y * 0.0f) / 20.0f) * (float) Math.PI * 2.0f * 0.25f;
+        float breathingAmount = (float) Math.sin(breathingPhase) * 0.015f;
+        poseStack.translate(0.0, breathingAmount * 0.3f, 0.0);
+        poseStack.scale(1.0f + breathingAmount * 0.15f, 1.0f, 1.0f + breathingAmount * 0.1f);
+
         float centerX = (data.minX + data.maxX) / 2.0f;
         float centerZ = (data.minZ + data.maxZ) / 2.0f;
         poseStack.translate(-centerX, -data.minY, -centerZ);
@@ -356,6 +362,14 @@ public class JavaModelRenderer {
 
         float mdlScale = data.modelScale;
         poseStack.scale(mdlScale, mdlScale, mdlScale);
+
+        // Breathing animation for skinned models
+        if (entity instanceof LivingEntity living) {
+            float breathingPhase = ((living.tickCount + (float)living.getDeltaMovement().y * 0.0f) / 20.0f) * (float) Math.PI * 2.0f * 0.25f;
+            float breathingAmount = (float) Math.sin(breathingPhase) * 0.015f;
+            poseStack.translate(0.0, breathingAmount * 0.3f, 0.0);
+            poseStack.scale(1.0f + breathingAmount * 0.15f, 1.0f, 1.0f + breathingAmount * 0.1f);
+        }
 
         float centerX = (data.minX + data.maxX) / 2.0f;
         float centerZ = (data.minZ + data.maxZ) / 2.0f;

@@ -31,6 +31,9 @@ public:
         // Per-axis integration factors: 0 locks an axis, 1 = free.
         Vec3 linearFactor{1, 1, 1};
         Vec3 angularFactor{1, 1, 1};
+        // Linear and angular damping (0 = no damping, 1 = critical damping)
+        float linearDamping{0.0f};
+        float angularDamping{0.0f};
         float mass;
         float restitution;
         float friction;
@@ -139,6 +142,13 @@ public:
     static void setJointAngularLimits(uint64_t jointId, float swingSpan1, float swingSpan2, float twistSpan);
     static void setJointLimit(uint64_t jointId, float linearLimit, float angularLimit);
     static void breakJointWithForce(uint64_t id, float force);
+
+    // Missing methods for PhysicsBridge Java class
+    static void setDamping(uint64_t id, float linearDamping, float angularDamping);
+    static void setMass(uint64_t id, float mass);
+    static void setActivationState(uint64_t id, bool active);
+    static Vec3 getVelocity(uint64_t id);
+    static float getMass(uint64_t id);
 
 private:
     static bool s_available;

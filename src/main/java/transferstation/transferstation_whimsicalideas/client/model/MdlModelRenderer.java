@@ -778,6 +778,12 @@ public class MdlModelRenderer {
         float scale = entity.getBbHeight() / 1.8f;
         poseStack.scale(scale, scale, scale);
 
+        // Breathing animation for native renderer
+        float breathingPhase = ((entity.tickCount + partialTicks) / 20.0f) * (float) Math.PI * 2.0f * 0.25f;
+        float breathingAmount = (float) Math.sin(breathingPhase) * 0.015f;
+        poseStack.translate(0.0, breathingAmount * 0.3f, 0.0);
+        poseStack.scale(1.0f + breathingAmount * 0.15f, 1.0f, 1.0f + breathingAmount * 0.1f);
+
         float mdlScale = (1.0f / 40.0f);
         try {
             mdlScale *= GmodNativeBridge.nativeGetModelScale(handle);
@@ -831,7 +837,16 @@ public class MdlModelRenderer {
                                         MultiBufferSource bufferSource, int packedLight, float partialTicks) {
         // Track fallback rendering in statistics
         totalDrawCalls.increment();
+        
+        // Add breathing to fallback as well
+        poseStack.pushPose();
+        float breathingPhase = ((entity.tickCount + partialTicks) / 20.0f) * (float) Math.PI * 2.0f * 0.25f;
+        float breathingAmount = (float) Math.sin(breathingPhase) * 0.015f;
+        poseStack.translate(0.0, breathingAmount * 0.3f, 0.0);
+        poseStack.scale(1.0f + breathingAmount * 0.15f, 1.0f, 1.0f + breathingAmount * 0.1f);
+        
         transferstation.transferstation_whimsicalideas.client.GmodModelRenderer.renderGmodModel(
                 entity, poseStack, bufferSource, packedLight, partialTicks);
+        poseStack.popPose();
     }
 }

@@ -16,6 +16,7 @@ public class AnimationLayers {
 
     public static final String BASE = "base";
     public static final String OVERLAY = "overlay";
+    public static final String BREATHING = "breathing";
 
     /** 所有可测方法为 static 纯函数，不依赖 MC 运行时（WeakHashMap<LivingEntity,..> 只在渲染路径使用）。 */
     private static final Map<LivingEntity, Map<String, LayerState>> layerStates =
@@ -148,5 +149,33 @@ public class AnimationLayers {
 
     public static void clearEntity(LivingEntity entity) {
         layerStates.remove(entity);
+    }
+
+    /**
+     * 确保呼吸层始终处于激活状态。
+     * 呼吸动画是程序化生成的，不需要外部文件。
+     */
+    public static void ensureBreathingActive(LivingEntity entity) {
+        if (entity == null) return;
+        Map<String, LayerState> layers = layerStates.computeIfAbsent(entity, k -> new HashMap<>());
+        LayerState s = layers.get(BREATHING);
+        if (s == null) {
+            s = new LayerState(BREATHING);
+            s.anim = AnimationProcessor.createBreathingAnimation();
+            s.weight = 1.0f;
+            s.mask = BoneMaskType.UPPER_BODY;
+            s.fadeTime = 0;
+            s.fadingOut = false;
+            layers.put(BREATHING, s);
+        }
+    }
+
+    /**
+     * 获取呼吸层状态（始终返回非 null，如果不存在会自动创建）。
+     */
+    public static LayerState getBreathingLayer(LivingEntity entity) {
+        ensureBreathingActive(entity);
+        Map<String, LayerState> layers = layerStates.get(entity);
+        return layers != null ? layers.get(BREATHING) : null;
     }
 }

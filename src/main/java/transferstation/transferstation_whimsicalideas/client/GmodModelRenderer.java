@@ -44,6 +44,12 @@ public class GmodModelRenderer {
         float scale = (bbHeight > 0.0f) ? bbHeight / 1.8f : 1.0f;
         poseStack.scale(scale, scale, scale);
 
+        // Breathing animation - subtle chest expansion/contraction
+        float breathingPhase = ((entity.tickCount + partialTicks) / 20.0f) * (float) Math.PI * 2.0f * 0.25f; // 4 second cycle
+        float breathingAmount = (float) Math.sin(breathingPhase) * 0.02f;
+        poseStack.translate(0.0, breathingAmount * 0.5f, 0.0);
+        poseStack.scale(1.0f + breathingAmount * 0.1f, 1.0f, 1.0f + breathingAmount * 0.1f);
+
         float bob = 0f;
         if (!entity.onGround() && entity.getDeltaMovement().y > 0) {
             bob = (float) Math.sin(entity.tickCount * 0.5f) * 0.02f;
