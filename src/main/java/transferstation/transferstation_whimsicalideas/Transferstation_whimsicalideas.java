@@ -32,6 +32,8 @@ import transferstation.transferstation_whimsicalideas.client.voice.VoiceCaptureS
 import transferstation.transferstation_whimsicalideas.client.voice.VoiceConfig;
 import transferstation.transferstation_whimsicalideas.client.voice.VoskSttEngine;
 import transferstation.transferstation_whimsicalideas.entity.ZhongyanShieldSoldierEntity;
+import transferstation.transferstation_whimsicalideas.entity.ZhongyanShieldSoldierMaidEntity;
+import transferstation.transferstation_whimsicalideas.entity.ZhongyanShieldSoldierMaidRenderer;
 import transferstation.transferstation_whimsicalideas.entity.ZhongyanShieldSoldierRenderer;
 import transferstation.transferstation_whimsicalideas.event.FractureHandler;
 import transferstation.transferstation_whimsicalideas.event.InjuryEventHandler;
@@ -115,6 +117,9 @@ public class Transferstation_whimsicalideas {
         }
         if (NpcModelRegistry.ZHONGYAN_SHIELD_SOLDIER.isPresent()) {
             event.put(NpcModelRegistry.ZHONGYAN_SHIELD_SOLDIER.get(), ZhongyanShieldSoldierEntity.createAttributes().build());
+        }
+        if (NpcModelRegistry.ZHONGYAN_SHIELD_SOLDIER_MAID.isPresent()) {
+            event.put(NpcModelRegistry.ZHONGYAN_SHIELD_SOLDIER_MAID.get(), ZhongyanShieldSoldierMaidEntity.createAttributes().build());
         }
     }
 
@@ -204,6 +209,13 @@ public class Transferstation_whimsicalideas {
                 event.registerEntityRenderer(
                         NpcModelRegistry.ZHONGYAN_SHIELD_SOLDIER.get(),
                         ZhongyanShieldSoldierRenderer::new
+                );
+            }
+
+            if (NpcModelRegistry.ZHONGYAN_SHIELD_SOLDIER_MAID.isPresent()) {
+                event.registerEntityRenderer(
+                        NpcModelRegistry.ZHONGYAN_SHIELD_SOLDIER_MAID.get(),
+                        ZhongyanShieldSoldierMaidRenderer::new
                 );
             }
         }
