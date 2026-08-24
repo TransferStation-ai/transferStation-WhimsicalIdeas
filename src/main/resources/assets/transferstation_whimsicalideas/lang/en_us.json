@@ -158,5 +158,9 @@
     "command.transferstation_whimsicalideas.export.not_found": "§cModel package not found: %s",
     "command.transferstation_whimsicalideas.export.no_models": "§cNo exportable model files in package %s",
     "item.transferstation_whimsicalideas.apple_phone": "Apple Phone",
-    "subtitle.transferstation_whimsicalideas.apple_phone": "Apple Phone playing music"
+    "subtitle.transferstation_whimsicalideas.apple_phone": "Apple Phone playing music",
+    "entity.transferstation_whimsicalideas.zhongyan_shield_soldier": "Zhongyan Shield Soldier",
+    "entity.transferstation_whimsicalideas.zhongyan_shield_soldier_maid": "Zhongyan Shield Soldier Maid",
+    "item.transferstation_whimsicalideas.zhongyan_shield_soldier_spawn_egg": "Zhongyan Shield Soldier Spawn Egg",
+    "item.transferstation_whimsicalideas.zhongyan_shield_soldier_maid_spawn_egg": "Zhongyan Shield Soldier Maid Spawn Egg"
 }

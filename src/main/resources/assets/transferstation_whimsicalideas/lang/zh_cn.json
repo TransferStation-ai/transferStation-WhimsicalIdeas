@@ -158,5 +158,9 @@
     "command.transferstation_whimsicalideas.export.not_found": "§c未找到模型包：%s",
     "command.transferstation_whimsicalideas.export.no_models": "§c模型包 %s 中没有可导出的模型文件",
     "item.transferstation_whimsicalideas.apple_phone": "苹果手机",
-    "subtitle.transferstation_whimsicalideas.apple_phone": "苹果手机播放音乐"
+    "subtitle.transferstation_whimsicalideas.apple_phone": "苹果手机播放音乐",
+    "entity.transferstation_whimsicalideas.zhongyan_shield_soldier": "终焉盾兵",
+    "entity.transferstation_whimsicalideas.zhongyan_shield_soldier_maid": "终焉盾兵·女仆装",
+    "item.transferstation_whimsicalideas.zhongyan_shield_soldier_spawn_egg": "终焉盾兵刷怪蛋",
+    "item.transferstation_whimsicalideas.zhongyan_shield_soldier_maid_spawn_egg": "终焉盾兵·女仆装刷怪蛋"
 }
