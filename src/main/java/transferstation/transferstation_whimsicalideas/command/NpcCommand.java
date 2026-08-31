@@ -85,8 +85,8 @@ public class NpcCommand {
         Level level = source.getLevel();
         if (level.isClientSide()) return 0;
 
-        String entityId = "npc_" + modelName.replace('/', '_').replace('\\', '_');
-        RegistryObject<EntityType<?>> registeredType = NpcModelRegistry.getRegisteredNpc(entityId);
+        String entityId = NpcModelRegistry.getEntityIdForModel(modelName);
+        RegistryObject<EntityType<?>> registeredType = entityId != null ? NpcModelRegistry.getRegisteredNpc(entityId) : null;
 
         EntityType<?> type;
         if (registeredType != null && registeredType.isPresent()) {

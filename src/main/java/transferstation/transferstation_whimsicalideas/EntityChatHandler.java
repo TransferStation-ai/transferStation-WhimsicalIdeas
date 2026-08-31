@@ -1,5 +1,7 @@
 package transferstation.transferstation_whimsicalideas;
 
+import net.minecraft.ChatFormatting;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -11,6 +13,7 @@ import net.minecraftforge.event.entity.EntityLeaveLevelEvent;
 import net.minecraftforge.event.server.ServerStartingEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
+import transferstation.transferstation_whimsicalideas.client.model.NpcEntity;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -47,6 +50,12 @@ public class EntityChatHandler {
         if (entity instanceof ServerPlayer) return;
 
         trackedEntities.put(entity.getUUID(), entity.getName().getString());
+
+        if (entity instanceof NpcEntity npc) {
+            Component displayName = npc.getDisplayName().copy().withStyle(ChatFormatting.WHITE);
+            Component joinMsg = Component.translatable("multiplayer.player.joined", displayName);
+            event.getLevel().getServer().getPlayerList().broadcastSystemMessage(joinMsg, true);
+        }
     }
 
     @SubscribeEvent

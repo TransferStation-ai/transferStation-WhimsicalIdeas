@@ -50,6 +50,8 @@ public class NpcModelRegistry {
     private static final ConcurrentHashMap<String, RegistryObject<EntityType<?>>> registeredNpcs = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, RegistryObject<Item>> spawnEggs = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, RegistryObject<Item>> attachmentItems = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, String> entityIdToModelPath = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, String> modelPathToEntityId = new ConcurrentHashMap<>();
     private static final Random RANDOM = new Random();
     private static final List<String> availableModels = new java.util.concurrent.CopyOnWriteArrayList<>();
 
@@ -279,6 +281,8 @@ public class NpcModelRegistry {
 
         if (entityType != null) {
             registeredNpcs.put(entityId, entityType);
+            entityIdToModelPath.put(entityId, modelName);
+            modelPathToEntityId.put(modelName, entityId);
         }
 
         int primaryColor = getEggColor(modelName, 0);
@@ -324,6 +328,8 @@ public class NpcModelRegistry {
                 .sized(0.6f * scale, 1.8f * scale)
                 .build(entityId));
         registeredNpcs.put(entityId, entityType);
+        entityIdToModelPath.put(entityId, modelPath);
+        modelPathToEntityId.put(modelPath, entityId);
         return entityType;
     }
 
@@ -346,11 +352,11 @@ public class NpcModelRegistry {
      * commands can actually use.
      */
     public static List<String> getAvailableNpcModels() {
-        List<String> npcModels = new ArrayList<>();
-        for (String entityId : registeredNpcs.keySet()) {
-            npcModels.add(entityId.substring("npc_".length()).replace('_', '/'));
-        }
-        return npcModels;
+        return new ArrayList<>(modelPathToEntityId.keySet());
+    }
+
+    public static String getEntityIdForModel(String modelPath) {
+        return modelPathToEntityId.get(modelPath);
     }
 
     public static String getRandomModel() {
@@ -361,11 +367,7 @@ public class NpcModelRegistry {
     }
 
     public static String getRandomNpcModel() {
-        List<String> npcModels = new ArrayList<>();
-        for (String entityId : registeredNpcs.keySet()) {
-            String modelName = entityId.substring("npc_".length()).replace('_', '/');
-            npcModels.add(modelName);
-        }
+        List<String> npcModels = new ArrayList<>(modelPathToEntityId.keySet());
         if (npcModels.isEmpty()) {
             return getRandomModel();
         }

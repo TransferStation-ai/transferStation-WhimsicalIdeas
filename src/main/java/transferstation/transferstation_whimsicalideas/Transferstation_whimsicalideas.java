@@ -25,6 +25,7 @@ import transferstation.transferstation_whimsicalideas.client.GmodModelConfig;
 import transferstation.transferstation_whimsicalideas.client.model.ModelLoadManager;
 import transferstation.transferstation_whimsicalideas.client.model.NpcEntity;
 import transferstation.transferstation_whimsicalideas.client.model.NpcModelRegistry;
+import transferstation.transferstation_whimsicalideas.client.model.YsmModelReader;
 import transferstation.transferstation_whimsicalideas.client.particle.ParticleManager;
 import transferstation.transferstation_whimsicalideas.client.renderer.NpcEntityRenderer;
 import transferstation.transferstation_whimsicalideas.client.renderer.NpcRagdollRenderer;
@@ -61,6 +62,9 @@ public class Transferstation_whimsicalideas {
         // Register built-in Valve NPC entities from the bundled registry JSON.
         // Must happen in the constructor while DeferredRegister is still unfrozen.
         registerBuiltinValveNpcs();
+
+        // Initialize YSM model reader for bot summon integration
+        YsmModelReader.initialize();
 
         GeckoLib.initialize();
 

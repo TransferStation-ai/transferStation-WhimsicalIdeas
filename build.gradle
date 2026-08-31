@@ -94,6 +94,12 @@ minecraft {
             // Please read: https://stackoverflow.com/questions/2031163/when-to-use-the-different-log-levels
             property 'forge.logging.console.level', 'debug'
 
+            // Remap external mod refmaps (e.g. YSM) from SRG to dev mappings at runtime.
+            property 'mixin.env.remapRefMap', 'true'
+            property 'mixin.env.refMapRemappingFile', "${projectDir}/build/createSrgToMcp/output.srg"
+
+            environment 'YSM_NATIVE_PATH', 'C:\\Temp\\ysm-native\\ysm-core.dll'
+
             mods {
                 "${mod_id}" {
                     source sourceSets.main
@@ -204,6 +210,9 @@ dependencies {
 
     // GeckoLib 4 - Bedrock-format model/animation engine (local flatDir jar)
     implementation fg.deobf("software.bernie.geckolib:geckolib-forge-1.20.1:4.8.4")
+
+    // YesSteveModel - must be deobfuscated via fg.deobf() so mixin @Shadow fields use Mojang names
+    implementation fg.deobf("ysm:ysm-2.6.5-forge+mc1.20.1:release")
 
 }
 
