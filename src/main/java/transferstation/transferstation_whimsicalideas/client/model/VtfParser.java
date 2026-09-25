@@ -19,6 +19,16 @@ public class VtfParser {
     private static final int MAX_FILE_SIZE = 256 * 1024 * 1024;
     private static final int MAX_DIMENSION = 8192;
 
+    // Canonical Valve IMAGE_FORMAT_* ids (Source SDK imageformat.h),
+    // cross-checked against VTFLib's VTFImageConvertInfo table and the Source
+    // engine imageformat.cpp g_ImageFormatInfo table. An earlier revision of
+    // this file used a shifted table (DXT1 was 14 instead of 13, BGRA4444 was
+    // 13 instead of 19, ATI1N/ATI2N were 17/18 instead of 38/37, ...), which
+    // sized mip chains and thumbnails wrongly and decoded block-compressed
+    // files as raw formats (solid white / broken alpha). Bit layouts follow
+    // the imageformat.h structs: field names are read LSB-first (e.g.
+    // BGR565 = B@0-4, G@5-10, R@11-15, which is also D3DFMT_R5G6B5).
+    private static final int FORMAT_RGBA8888 = 0;
     private static final int FORMAT_ABGR8888 = 1;
     private static final int FORMAT_RGB888 = 2;
     private static final int FORMAT_BGR888 = 3;
@@ -27,26 +37,34 @@ public class VtfParser {
     private static final int FORMAT_IA88 = 6;
     private static final int FORMAT_P8 = 7;
     private static final int FORMAT_A8 = 8;
-    private static final int FORMAT_BGRX8888 = 10;
-    private static final int FORMAT_BGR565 = 11;
-    private static final int FORMAT_BGRA4444 = 13;
-    private static final int FORMAT_DXT1 = 14;
-    private static final int FORMAT_DXT3 = 15;
-    private static final int FORMAT_DXT5 = 16;
-    private static final int FORMAT_DXT1_ONEBITALPHA = 19;
-    private static final int FORMAT_BGRA5551 = 20;
-    private static final int FORMAT_RGBA16161616F = 25;
-    private static final int FORMAT_RGBA16F = 23;
-    private static final int FORMAT_RGB32F = 24;
-    private static final int FORMAT_RG1616F = 26;
-    private static final int FORMAT_RG32F = 27;
-    private static final int FORMAT_RGB161616F = 28;
-
-    // Extended format support
-    private static final int FORMAT_ATI1N = 17;
-    private static final int FORMAT_ATI2N = 18;
-    private static final int FORMAT_BC6H = 29;
-    private static final int FORMAT_BC7 = 30;
+    private static final int FORMAT_RGB888_BLUESCREEN = 9;
+    private static final int FORMAT_BGR888_BLUESCREEN = 10;
+    private static final int FORMAT_ARGB8888 = 11;
+    private static final int FORMAT_BGRA8888 = 12;
+    private static final int FORMAT_DXT1 = 13;
+    private static final int FORMAT_DXT3 = 14;
+    private static final int FORMAT_DXT5 = 15;
+    private static final int FORMAT_BGRX8888 = 16;
+    private static final int FORMAT_BGR565 = 17;
+    private static final int FORMAT_BGRX5551 = 18;
+    private static final int FORMAT_BGRA4444 = 19;
+    private static final int FORMAT_DXT1_ONEBITALPHA = 20;
+    private static final int FORMAT_BGRA5551 = 21;
+    private static final int FORMAT_UV88 = 22;
+    private static final int FORMAT_UVWQ8888 = 23;
+    private static final int FORMAT_RGBA16161616F = 24;
+    private static final int FORMAT_RGBA16161616 = 25;
+    private static final int FORMAT_UVLX8888 = 26;
+    private static final int FORMAT_R32F = 27;
+    private static final int FORMAT_RGB323232F = 28;
+    private static final int FORMAT_RGBA32323232F = 29;
+    // 30-36 are depth/stencil formats, never stored as VTF image data.
+    private static final int FORMAT_ATI2N = 37;
+    private static final int FORMAT_ATI1N = 38;
+    // imageformat.h has no BC6H/BC7; these ids are VTFLib extensions
+    // (VTFLib enum continues: 69=R8, 70=BC7, 71=BC6H, 72=BC4, 73=BC5).
+    private static final int FORMAT_BC7 = 70;
+    private static final int FORMAT_BC6H = 71;
 
     public static BufferedImage parseToBufferedImage(byte[] data) throws IOException {
         VtfImageData imageData = parse(data);
@@ -143,15 +161,19 @@ public class VtfParser {
         int faceCount = isCubemap ? 6 : 1;
 
         // VTF stores data mip-major: mipmaps from smallest (mipmapCount-1) to
-        // largest (mipmap 0); within each mipmap level, all frames are stored
+        // largest (mip 0); within each mipmap level, all frames are stored
         // contiguously (first to last), and within each frame, all faces.
         // Precompute the total size of all smaller mip levels first so the
         // thumbnail skip below can be clamped to the space actually available
-        // in the file. Some exporters (GMOD model packs) write a wrong low-res
-        // thumbnail size in the header — e.g. 16x16 BGRA4444 (512 bytes) when
-        // the real thumbnail is 8x8 (128 bytes) — which shifts every mip level
-        // and garbles the full-res pixels (DXT alpha reads garbage -> the model
-        // renders translucent). Mirrors the native vtf_decoder.cpp.
+        // in the file (defensive against genuinely malformed files).
+        //
+        // NOTE: these sizes are only correct with the canonical Valve
+        // IMAGE_FORMAT ids (imageformat.h). The previous shifted table sized a
+        // 16x16 DXT1 thumbnail (128 bytes) as BGRA4444 (512 bytes), so the
+        // skip below ate 384 bytes of real pixel data and every texture in the
+        // file came out shifted (full-res DXT1 then decoded as BGRA4444 ->
+        // solid white). The exporters' headers were correct; our enum was
+        // wrong. Mirrors the native vtf_decoder.cpp.
         long mipChainBytes = 0;
         for (int i = mipmapCount - 1; i > 0; i--) {
             int mipWidth = Math.max(1, width >> i);
@@ -286,12 +308,19 @@ public class VtfParser {
     }
 
     private static int getBytesPerPixel(int format) {
+        // Canonical byte counts (imageformat.h numBytes / VTFLib
+        // VTFImageConvertInfo). Block-compressed formats must never reach
+        // this - computeImageDataSize checks isBlockCompressed first.
         return switch (format) {
-            case FORMAT_RGB888, FORMAT_BGR888 -> 3;
-            case FORMAT_RG1616F, FORMAT_RG32F -> 8;
-            case FORMAT_RGB161616F -> 6;
-            case FORMAT_BGRA4444, FORMAT_RGB565, FORMAT_BGR565, FORMAT_BGRA5551, FORMAT_IA88 -> 2;
+            case FORMAT_RGB888, FORMAT_BGR888,
+                 FORMAT_RGB888_BLUESCREEN, FORMAT_BGR888_BLUESCREEN -> 3;
+            case FORMAT_RGB565, FORMAT_BGR565, FORMAT_BGRX5551,
+                 FORMAT_BGRA4444, FORMAT_BGRA5551, FORMAT_IA88, FORMAT_UV88 -> 2;
             case FORMAT_I8, FORMAT_A8, FORMAT_P8 -> 1;
+            case FORMAT_RGBA16161616F, FORMAT_RGBA16161616 -> 8;
+            case FORMAT_RGB323232F -> 12;
+            case FORMAT_RGBA32323232F -> 16;
+            // 4: RGBA8888/ABGR/BGRA/BGRX/ARGB/UVWQ/UVLX/R32F and unknown ids
             default -> 4;
         };
     }
@@ -311,23 +340,8 @@ public class VtfParser {
             int rowBlocks = (width + 3) / 4;
             int colBlocks = (height + 3) / 4;
             return rowBlocks * colBlocks * blockSize;
-        } else if (format == FORMAT_RGBA16161616F) {
-            return width * height * 8;
-        } else if (format == FORMAT_RGBA16F) {
-            return width * height * 8;
-        } else if (format == FORMAT_RGB32F) {
-            return width * height * 12;
-        } else if (format == FORMAT_RG1616F) {
-            return width * height * 4;
-        } else if (format == FORMAT_RG32F) {
-            return width * height * 8;
-        } else if (format == FORMAT_RGB161616F) {
-            return width * height * 6;
-        } else if (format >= 0) {
-            int bytesPerPixel = getBytesPerPixel(format);
-            return width * height * bytesPerPixel;
         }
-        return 0;
+        return width * height * getBytesPerPixel(format);
     }
 
     private static BufferedImage decodeToImage(byte[] data, int width, int height, int format, byte[] palette) {
@@ -370,25 +384,25 @@ public class VtfParser {
                 decodeBGR565(data, width, height, pixels);
                 break;
             case FORMAT_BGRA5551:
-                decodeBGRA5551(data, width, height, pixels);
+                decodeBGRA5551(data, width, height, pixels, false);
+                break;
+            case FORMAT_BGRX5551:
+                decodeBGRA5551(data, width, height, pixels, true);
                 break;
             case FORMAT_BGRA4444:
                 decodeBGRA4444(data, width, height, pixels);
                 break;
-            case FORMAT_RGBA16161616F, FORMAT_RGBA16F:
+            case FORMAT_RGBA16161616F:
                 decodeRGBA16F(data, width, height, pixels);
                 break;
-            case FORMAT_RGB32F:
+            case FORMAT_RGBA16161616:
+                decodeRGBA16161616(data, width, height, pixels);
+                break;
+            case FORMAT_RGB323232F:
                 decodeRGB32F(data, width, height, pixels);
                 break;
-            case FORMAT_RG1616F:
-                decodeRG1616F(data, width, height, pixels);
-                break;
-            case FORMAT_RG32F:
-                decodeRG32F(data, width, height, pixels);
-                break;
-            case FORMAT_RGB161616F:
-                decodeRGB161616F(data, width, height, pixels);
+            case FORMAT_RGBA32323232F:
+                decodeRGBA32323232F(data, width, height, pixels);
                 break;
             case FORMAT_ATI1N:
                 decodeATI1N(data, width, height, pixels);
@@ -403,22 +417,7 @@ public class VtfParser {
                 decodeBC7(data, width, height, pixels);
                 break;
             default:
-                boolean swapBR;
-                boolean hasAlpha = switch (format) {
-                    case FORMAT_BGR888, FORMAT_BGRX8888 -> {
-                        swapBR = true;
-                        yield (format != FORMAT_BGRX8888);
-                    }
-                    case FORMAT_ABGR8888 -> {
-                        swapBR = true;
-                        yield true;
-                    }
-                    default -> {
-                        swapBR = false;
-                        yield true;
-                    }
-                };
-                decodeRawRGBA(data, width, height, pixels, getBytesPerPixel(format), swapBR, hasAlpha);
+                decodeRawRGBA(data, width, height, pixels, format);
                 break;
         }
 
@@ -426,21 +425,33 @@ public class VtfParser {
         return image;
     }
 
-    private static void decodeRawRGBA(byte[] data, int width, int height, int[] pixels, int bytesPerPixel, boolean swapBR, boolean hasAlpha) {
+    private static void decodeRawRGBA(byte[] data, int width, int height, int[] pixels, int format) {
+        // Channel order per canonical IMAGE_FORMAT definitions (Valve
+        // imageformat.h structs + VTFLib VTFImageConvertInfo component
+        // indices; names/fields are read LSB-first). Index -1 means the
+        // channel is absent (blue -> 0, alpha -> 255).
+        int iR, iG, iB, iA;
+        switch (format) {
+            case FORMAT_ABGR8888 -> { iR = 3; iG = 2; iB = 1; iA = 0; }   // bytes A,B,G,R
+            case FORMAT_ARGB8888 -> { iR = 3; iG = 0; iB = 1; iA = 2; }   // VTFLib order: bytes G,B,A,R
+            case FORMAT_BGRA8888 -> { iR = 2; iG = 1; iB = 0; iA = 3; }   // bytes B,G,R,A (D3DFMT_A8R8G8B8)
+            case FORMAT_BGRX8888 -> { iR = 2; iG = 1; iB = 0; iA = -1; }  // bytes B,G,R,X
+            case FORMAT_BGR888, FORMAT_BGR888_BLUESCREEN ->
+                    { iR = 2; iG = 1; iB = 0; iA = -1; }
+            case FORMAT_UV88 -> { iR = 0; iG = 1; iB = -1; iA = -1; }
+            // RGBA8888, RGB888, RGB888_BLUESCREEN, UVWQ8888, UVLX8888,
+            // R32F and unknown ids: straight R,G,B[,A]
+            default -> { iR = 0; iG = 1; iB = 2; iA = 3; }
+        }
+        int bytesPerPixel = getBytesPerPixel(format);
         int idx = 0;
         for (int y = 0; y < height; y++) {
             for (int x = 0; x < width; x++) {
                 if (idx + bytesPerPixel <= data.length) {
-                    int ch0 = data[idx] & 0xFF;
-                    int ch1 = data[idx + 1] & 0xFF;
-                    int ch2 = data[idx + 2] & 0xFF;
-                    int a = (hasAlpha && bytesPerPixel >= 4) ? (data[idx + 3] & 0xFF) : 255;
-                    int r, g, b;
-                    if (swapBR) {
-                        b = ch0; g = ch1; r = ch2;
-                    } else {
-                        r = ch0; g = ch1; b = ch2;
-                    }
+                    int r = iR >= 0 && iR < bytesPerPixel ? data[idx + iR] & 0xFF : 0;
+                    int g = iG >= 0 && iG < bytesPerPixel ? data[idx + iG] & 0xFF : 0;
+                    int b = iB >= 0 && iB < bytesPerPixel ? data[idx + iB] & 0xFF : 0;
+                    int a = iA >= 0 && iA < bytesPerPixel ? data[idx + iA] & 0xFF : 255;
                     pixels[y * width + x] = (a << 24) | (r << 16) | (g << 8) | b;
                     idx += bytesPerPixel;
                 } else {
@@ -478,30 +489,20 @@ public class VtfParser {
         }
     }
 
-    private static void decodeRGB565(byte[] data, int width, int height, int[] pixels) {
-        int idx = 0;
-        for (int y = 0; y < height; y++) {
-            for (int x = 0; x < width; x++) {
-                if (idx + 1 < data.length) {
-                    int c = (data[idx] & 0xFF) | ((data[idx + 1] & 0xFF) << 8);
-                    pixels[y * width + x] = rgb565to888(c);
-                    idx += 2;
-                } else {
-                    pixels[y * width + x] = 0xFFFFFFFF;
-                }
-            }
-        }
-    }
+    private static int expand5(int v) { return (v << 3) | (v >> 2); }
 
-    private static void decodeBGR565(byte[] data, int width, int height, int[] pixels) {
+    private static void decodeRGB565(byte[] data, int width, int height, int[] pixels) {
+        // IMAGE_FORMAT_RGB565: name read LSB-first -> R@0-4, G@5-10, B@11-15
+        // (VTFLib VTFImageConvertInfo: iR=0, iG=1, iB=2).
         int idx = 0;
         for (int y = 0; y < height; y++) {
             for (int x = 0; x < width; x++) {
                 if (idx + 1 < data.length) {
                     int c = (data[idx] & 0xFF) | ((data[idx + 1] & 0xFF) << 8);
-                    int b = ((c >> 11) & 0x1F) * 255 / 31;
-                    int g = ((c >> 5) & 0x3F) * 255 / 63;
-                    int r = (c & 0x1F) * 255 / 31;
+                    int r = expand5(c & 0x1F);
+                    int g = ((c >> 5) & 0x3F);
+                    g = (g << 2) | (g >> 4);
+                    int b = expand5((c >> 11) & 0x1F);
                     pixels[y * width + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
                     idx += 2;
                 } else {
@@ -511,16 +512,41 @@ public class VtfParser {
         }
     }
 
-    private static void decodeBGRA5551(byte[] data, int width, int height, int[] pixels) {
+    private static void decodeBGR565(byte[] data, int width, int height, int[] pixels) {
+        // IMAGE_FORMAT_BGR565: B@0-4, G@5-10, R@11-15 - identical storage to
+        // D3DFMT_R5G6B5 (engine ImageFormatToD3DFormat maps the two directly),
+        // i.e. R in the high bits like ordinary RGB565.
         int idx = 0;
         for (int y = 0; y < height; y++) {
             for (int x = 0; x < width; x++) {
                 if (idx + 1 < data.length) {
                     int c = (data[idx] & 0xFF) | ((data[idx + 1] & 0xFF) << 8);
-                    int b = ((c >> 11) & 0x1F) * 255 / 31;
-                    int g = ((c >> 6) & 0x1F) * 255 / 31;
-                    int r = ((c >> 1) & 0x1F) * 255 / 31;
-                    int a = (c & 1) * 255;
+                    int r = expand5((c >> 11) & 0x1F);
+                    int g = ((c >> 5) & 0x3F);
+                    g = (g << 2) | (g >> 4);
+                    int b = expand5(c & 0x1F);
+                    pixels[y * width + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                    idx += 2;
+                } else {
+                    pixels[y * width + x] = 0xFFFFFFFF;
+                }
+            }
+        }
+    }
+
+    private static void decodeBGRA5551(byte[] data, int width, int height, int[] pixels, boolean ignoreAlpha) {
+        // IMAGE_FORMAT_BGRA5551 = D3DFMT_A1R5G5B5: B@0-4, G@5-9, R@10-14,
+        // A@15 (imageformat.h BGRA5551_t {b,g,r,a} + engine D3D mapping).
+        // BGRX5551 = D3DFMT_X1R5G5B5 is identical with the top bit ignored.
+        int idx = 0;
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                if (idx + 1 < data.length) {
+                    int c = (data[idx] & 0xFF) | ((data[idx + 1] & 0xFF) << 8);
+                    int b = expand5(c & 0x1F);
+                    int g = expand5((c >> 5) & 0x1F);
+                    int r = expand5((c >> 10) & 0x1F);
+                    int a = ignoreAlpha ? 255 : (((c >> 15) & 1) * 255);
                     pixels[y * width + x] = (a << 24) | (r << 16) | (g << 8) | b;
                     idx += 2;
                 } else {
@@ -531,15 +557,17 @@ public class VtfParser {
     }
 
     private static void decodeBGRA4444(byte[] data, int width, int height, int[] pixels) {
+        // IMAGE_FORMAT_BGRA4444 = D3DFMT_A4R4G4B4: B@0-3, G@4-7, R@8-11,
+        // A@12-15 (imageformat.h BGRA4444_t {b,g,r,a} + engine D3D mapping).
         int idx = 0;
         for (int y = 0; y < height; y++) {
             for (int x = 0; x < width; x++) {
                 if (idx + 1 < data.length) {
                     int c = (data[idx] & 0xFF) | ((data[idx + 1] & 0xFF) << 8);
-                    int a = ((c >> 12) & 0xF) * 17;
-                    int b = ((c >> 8) & 0xF) * 17;
+                    int b = (c & 0xF) * 17;
                     int g = ((c >> 4) & 0xF) * 17;
-                    int r = (c & 0xF) * 17;
+                    int r = ((c >> 8) & 0xF) * 17;
+                    int a = ((c >> 12) & 0xF) * 17;
                     pixels[y * width + x] = (a << 24) | (r << 16) | (g << 8) | b;
                     idx += 2;
                 } else {
@@ -569,6 +597,24 @@ public class VtfParser {
         }
     }
 
+    private static void decodeRGBA16161616(byte[] data, int width, int height, int[] pixels) {
+        // IMAGE_FORMAT_RGBA16161616: four little-endian uint16 channels,
+        // scaled down to 8 bits per channel.
+        int idx = 0;
+        for (int i = 0; i < width * height; i++) {
+            if (idx + 7 < data.length) {
+                int r = (((data[idx] & 0xFF) | ((data[idx + 1] & 0xFF) << 8))) >> 8;
+                int g = (((data[idx + 2] & 0xFF) | ((data[idx + 3] & 0xFF) << 8))) >> 8;
+                int b = (((data[idx + 4] & 0xFF) | ((data[idx + 5] & 0xFF) << 8))) >> 8;
+                int a = (((data[idx + 6] & 0xFF) | ((data[idx + 7] & 0xFF) << 8))) >> 8;
+                pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
+                idx += 8;
+            } else {
+                pixels[i] = 0xFFFFFFFF;
+            }
+        }
+    }
+
     private static void decodeRGB32F(byte[] data, int width, int height, int[] pixels) {
         int idx = 0;
         for (int i = 0; i < width * height; i++) {
@@ -588,51 +634,18 @@ public class VtfParser {
         }
     }
 
-    private static void decodeRG1616F(byte[] data, int width, int height, int[] pixels) {
+    private static void decodeRGBA32323232F(byte[] data, int width, int height, int[] pixels) {
+        // IMAGE_FORMAT_RGBA32323232F: four little-endian float32 channels.
         int idx = 0;
         for (int i = 0; i < width * height; i++) {
-            if (idx + 3 < data.length) {
-                float r = halfToFloat((data[idx] & 0xFF) | ((data[idx + 1] & 0xFF) << 8));
-                float g = halfToFloat((data[idx + 2] & 0xFF) | ((data[idx + 3] & 0xFF) << 8));
-                int ri = Math.min(255, Math.max(0, (int)(r * 255.0f)));
-                int gi = Math.min(255, Math.max(0, (int)(g * 255.0f)));
-                pixels[i] = 0xFF000000 | (ri << 16) | (gi << 8);
-                idx += 4;
-            } else {
-                pixels[i] = 0xFFFFFFFF;
-            }
-        }
-    }
-
-    private static void decodeRG32F(byte[] data, int width, int height, int[] pixels) {
-        int idx = 0;
-        for (int i = 0; i < width * height; i++) {
-            if (idx + 7 < data.length) {
-                ByteBuffer bb = ByteBuffer.wrap(data, idx, 8).order(ByteOrder.LITTLE_ENDIAN);
-                float r = bb.getFloat();
-                float g = bb.getFloat();
-                int ri = Math.min(255, Math.max(0, (int)(r * 255.0f)));
-                int gi = Math.min(255, Math.max(0, (int)(g * 255.0f)));
-                pixels[i] = 0xFF000000 | (ri << 16) | (gi << 8);
-                idx += 8;
-            } else {
-                pixels[i] = 0xFFFFFFFF;
-            }
-        }
-    }
-
-    private static void decodeRGB161616F(byte[] data, int width, int height, int[] pixels) {
-        int idx = 0;
-        for (int i = 0; i < width * height; i++) {
-            if (idx + 5 < data.length) {
-                float r = halfToFloat((data[idx] & 0xFF) | ((data[idx + 1] & 0xFF) << 8));
-                float g = halfToFloat((data[idx + 2] & 0xFF) | ((data[idx + 3] & 0xFF) << 8));
-                float b = halfToFloat((data[idx + 4] & 0xFF) | ((data[idx + 5] & 0xFF) << 8));
-                int ri = Math.min(255, Math.max(0, (int)(r * 255.0f)));
-                int gi = Math.min(255, Math.max(0, (int)(g * 255.0f)));
-                int bi = Math.min(255, Math.max(0, (int)(b * 255.0f)));
-                pixels[i] = 0xFF000000 | (ri << 16) | (gi << 8) | bi;
-                idx += 6;
+            if (idx + 15 < data.length) {
+                ByteBuffer bb = ByteBuffer.wrap(data, idx, 16).order(ByteOrder.LITTLE_ENDIAN);
+                int r = Math.min(255, Math.max(0, (int)(bb.getFloat() * 255.0f)));
+                int g = Math.min(255, Math.max(0, (int)(bb.getFloat() * 255.0f)));
+                int b = Math.min(255, Math.max(0, (int)(bb.getFloat() * 255.0f)));
+                int a = Math.min(255, Math.max(0, (int)(bb.getFloat() * 255.0f)));
+                pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
+                idx += 16;
             } else {
                 pixels[i] = 0xFFFFFFFF;
             }
@@ -1496,11 +1509,11 @@ public class VtfParser {
                         alphas[2 + i] = ((a0 * (6 - i) + a1 * (1 + i)) / 7) & 0xFF;
                     }
                 } else {
-                    // DXT5 spec: when a0 <= a1, 6 interpolated steps use divisor 5:
-                    //   value = (a0*(5-i) + a1*(1+i)) / 5   for i in 0..5
+                    // DXT5 spec: when a0 <= a1, 4 interpolated steps use divisor 5:
+                    //   value = (a0*(4-i) + a1*(1+i)) / 5   for i in 0..3
                     // with explicit 0 and 255 endpoints at indices 6 and 7.
-                    for (int i = 0; i < 6; i++) {
-                        alphas[2 + i] = ((a0 * (5 - i) + a1 * (1 + i)) / 5) & 0xFF;
+                    for (int i = 0; i < 4; i++) {
+                        alphas[2 + i] = ((a0 * (4 - i) + a1 * (1 + i)) / 5) & 0xFF;
                     }
                     alphas[6] = 0;
                     alphas[7] = 255;
@@ -1535,9 +1548,15 @@ public class VtfParser {
     }
 
     private static int rgb565to888(int c) {
-        int r = ((c >> 11) & 0x1F) * 255 / 31;
-        int g = ((c >> 5) & 0x3F) * 255 / 63;
-        int b = (c & 0x1F) * 255 / 31;
+        // BC1 standard endpoint expansion: bit replication
+        // (hardware/D3D reference behavior; *255/31 floors and is off by 1
+        // for some values).
+        int r = (c >> 11) & 0x1F;
+        int g = (c >> 5) & 0x3F;
+        int b = c & 0x1F;
+        r = (r << 3) | (r >> 2);
+        g = (g << 2) | (g >> 4);
+        b = (b << 3) | (b >> 2);
         return 0xFF000000 | (r << 16) | (g << 8) | b;
     }
 

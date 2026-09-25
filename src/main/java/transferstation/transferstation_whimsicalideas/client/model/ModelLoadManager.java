@@ -804,10 +804,17 @@ public class ModelLoadManager {
         result.skinTable.addAll(mdl.skinTable);
         result.currentSkinFamily = 0;
 
-        buildMeshes(mdl, vvd, vtx, meshTextureMap, result);
+        // Retain the parsed intermediate data so a bodyGroupChoices change can rebuild
+        // mesh lists in place without re-reading/re-parsing the disk trio.
+        result.retainedMdl = mdl;
+        result.retainedVvd = vvd;
+        result.retainedVtx = vtx;
+        result.retainedMeshTextureMap = meshTextureMap;
+
+        buildMeshes(mdl, vvd, vtx, meshTextureMap, result.bodyGroupChoices, result);
 
         for (int lod = 1; lod <= 3; lod++) {
-            List<SourceModelData.MeshData> lodMeshes = buildMeshesForLod(mdl, vvd, vtx, lod, meshTextureMap);
+            List<SourceModelData.MeshData> lodMeshes = buildMeshesForLod(mdl, vvd, vtx, lod, meshTextureMap, result.bodyGroupChoices);
             if (!lodMeshes.isEmpty()) {
                 switch (lod) {
                     case 1 -> result.lodMeshes1.addAll(lodMeshes);
@@ -888,6 +895,62 @@ public class ModelLoadManager {
         }
 
         return result;
+    }
+
+    /**
+     * Rebuild the mesh lists of a parsed Source model using a new bodygroup selection
+     * (GMod SetBodygroup). Requires the model to retain its parsed intermediate data
+     * (retainedMdl/retainedVvd/retainedVtx/retainedMeshTextureMap, populated by
+     * buildSourceModelData). Mutates {@code data.bodyGroupChoices} and recomputes
+     * meshes + lodMeshes1-3 + bounds in place. No-op (returns false) if the model was
+     * not built from a Source trio (BBModel/SMD) or has no geometry to re-skin.
+     *
+     * @param data    model whose bodygroups should change
+     * @param choices new per-bodypart ordinal selection (-1 = default first non-empty)
+     * @return true if meshes were rebuilt
+     */
+    public static boolean applyBodyGroupChoices(SourceModelData data, List<Integer> choices) {
+        if (data == null || data.retainedMdl == null || data.retainedVvd == null || data.retainedVtx == null) {
+            return false;
+        }
+        MdlDataTypes.ParsedModel mdl = data.retainedMdl;
+        VvdParser.ParsedVvd vvd = data.retainedVvd;
+        VtxParser.ParsedVtx vtx = data.retainedVtx;
+        Map<Integer, SourceModelData.MeshTextureInfo> meshTextureMap = data.retainedMeshTextureMap;
+
+        List<Integer> normalized = new ArrayList<>(choices != null ? choices : List.of());
+        while (normalized.size() < mdl.bodyParts.size()) {
+            normalized.add(-1);
+        }
+        for (int i = 0; i < normalized.size(); i++) {
+            if (normalized.get(i) == null) normalized.set(i, -1);
+        }
+
+        data.bodyGroupChoices.clear();
+        data.bodyGroupChoices.addAll(normalized);
+
+        data.meshes.clear();
+        data.meshes.addAll(buildMeshesForLod(mdl, vvd, vtx, 0, meshTextureMap, normalized));
+        data.lodMeshes1.clear();
+        data.lodMeshes2.clear();
+        data.lodMeshes3.clear();
+        for (int lod = 1; lod <= 3; lod++) {
+            List<SourceModelData.MeshData> lodMeshes = buildMeshesForLod(mdl, vvd, vtx, lod, meshTextureMap, normalized);
+            if (lodMeshes.isEmpty()) continue;
+            switch (lod) {
+                case 1 -> data.lodMeshes1.addAll(lodMeshes);
+                case 2 -> data.lodMeshes2.addAll(lodMeshes);
+                case 3 -> data.lodMeshes3.addAll(lodMeshes);
+            }
+        }
+
+        data.minX = Float.MAX_VALUE; data.maxX = -Float.MAX_VALUE;
+        data.minY = Float.MAX_VALUE; data.maxY = -Float.MAX_VALUE;
+        data.minZ = Float.MAX_VALUE; data.maxZ = -Float.MAX_VALUE;
+        computeBounds(data);
+        LOGGER.info("[ModelLoadManager] Rebuilt {} meshes for bodygroup choices {} ({} triangles, {} vertices)",
+            data.meshes.size(), normalized, data.totalTriangles(), data.totalVertices());
+        return true;
     }
 
     private static Path getCacheFilePath(Path packageDir) {
@@ -2552,7 +2615,8 @@ public class ModelLoadManager {
         VvdParser.ParsedVvd vvd,
         VtxParser.ParsedVtx vtx,
         int lodLevel,
-        Map<Integer, SourceModelData.MeshTextureInfo> meshTextureMap
+        Map<Integer, SourceModelData.MeshTextureInfo> meshTextureMap,
+        List<Integer> bodyGroupChoices
     ) {
         List<SourceModelData.MeshData> meshes = new ArrayList<>();
         List<VvdParser.StudioVertexExt> vvdVerts = vvd.vertices;
@@ -2602,16 +2666,46 @@ public class ModelLoadManager {
         // emit geometry; subsequent ones are bodygroup variants that would overlap.
         // The VTX / MDL mesh cursors still advance across all models to maintain
         // lockstep, but mesh output is skipped for non-primary bodygroup models.
-        boolean[] bodygroupActiveModelSeen = new boolean[mdl.bodyParts.size()];
-        for (int bpIdx = 0; bpIdx < mdl.bodyParts.size(); bpIdx++) {
+        // Determine the chosen sub-model ordinal per bodypart (GMod SetBodygroup).
+        // Each bodypart maps to one bodygroup; the choice is the in-bodypart ordinal
+        // of the sub-model to render (e.g. Bra vs Bra_up vs Bra_down). Default (or an
+        // invalid/empty choice) resolves to the first model with geometry, preserving
+        // the historical "first non-empty model per bodypart" behavior.
+        int numBp = mdl.bodyParts.size();
+        int[] chosenOrdinalPerBp = new int[Math.max(numBp, 1)];
+        for (int bpIdx = 0; bpIdx < numBp; bpIdx++) {
+            int firstNonEmpty = 0;
+            int geometryOrdinal = 0;
+            int queriedOrdinal = (bodyGroupChoices != null && bodyGroupChoices.size() > bpIdx
+                && bodyGroupChoices.get(bpIdx) != null && bodyGroupChoices.get(bpIdx) >= 0)
+                ? bodyGroupChoices.get(bpIdx) : -1;
+            int chosen = -1;
+            for (int mi = 0; mi < mdlModelCount; mi++) {
+                MdlDataTypes.Model model = mdl.models.get(mi);
+                if (model.bodypartIndex != bpIdx) continue;
+                if (model.nummeshes > 0) {
+                    if (firstNonEmpty == 0) firstNonEmpty = geometryOrdinal;
+                    if (chosen < 0) {
+                        if (queriedOrdinal < 0 || geometryOrdinal == queriedOrdinal) {
+                            chosen = geometryOrdinal;
+                        }
+                    }
+                }
+                geometryOrdinal++;
+            }
+            if (chosen < 0) chosen = firstNonEmpty;
+            chosenOrdinalPerBp[bpIdx] = chosen;
+        }
+        for (int bpIdx = 0; bpIdx < numBp; bpIdx++) {
+            int ordinalInBp = 0;
             for (int modelIdx = 0; modelIdx < mdlModelCount; modelIdx++) {
                 MdlDataTypes.Model model = mdl.models.get(modelIdx);
                 if (model.bodypartIndex != bpIdx) continue;
 
-                boolean shadowOnly = bodygroupActiveModelSeen[bpIdx];
-                if (model.nummeshes > 0) {
-                    bodygroupActiveModelSeen[bpIdx] = true;
-                }
+                // Emit geometry only for the chosen sub-model; all other sub-models in
+                // this bodygroup are mutually-exclusive alternatives and are skipped.
+                boolean shadowOnly = (ordinalInBp != chosenOrdinalPerBp[bpIdx]);
+                ordinalInBp++;
                 if (shadowOnly) {
                     LOGGER.debug("[ModelLoadManager] Bodygroup variant model[{}] (bpIdx={}): advancing cursors without emitting geometry",
                         modelIdx, bpIdx);
@@ -2855,9 +2949,10 @@ public class ModelLoadManager {
         VvdParser.ParsedVvd vvd,
         VtxParser.ParsedVtx vtx,
         Map<Integer, SourceModelData.MeshTextureInfo> meshTextureMap,
+        List<Integer> bodyGroupChoices,
         SourceModelData result
     ) {
-        List<SourceModelData.MeshData> meshes = buildMeshesForLod(mdl, vvd, vtx, 0, meshTextureMap);
+        List<SourceModelData.MeshData> meshes = buildMeshesForLod(mdl, vvd, vtx, 0, meshTextureMap, bodyGroupChoices);
         result.meshes.addAll(meshes);
         if (result.meshes.isEmpty()) {
             LOGGER.warn("[ModelLoadManager] No meshes built: VTX produced no triangles. Model will be skipped (renders nothing).");

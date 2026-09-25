@@ -50,3 +50,6 @@ logs
 /docs/
 /.project
 /bin/
+/tools/
+/.settings/
+

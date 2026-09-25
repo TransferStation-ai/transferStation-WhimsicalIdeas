@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <mutex>
 #include <future>
+#include <filesystem>
 
 class ModelLoader {
 public:
@@ -93,37 +94,38 @@ public:
 
     // SMD fallback loader
     static std::unique_ptr<LoadedModel> loadFromSmd(
-        const std::string& pkgDir,
-        const std::string& smdPath,
-        const std::string& materialsDir
+        const std::filesystem::path& pkgDir,
+        const std::filesystem::path& smdPath,
+        const std::filesystem::path& materialsDir
     );
 
     static std::vector<MeshData> buildMeshes(
         const MdlParser::ParsedMdl& mdl,
         const VvdParser::ParsedVvd& vvd,
         const VtxParser::ParsedVtx& vtx,
-        int lodLevel = 0
+        int lodLevel = 0,
+        const std::vector<int>& bodyGroupChoices = {}
     );
 
     static void clearTextureCache();
 
     // Parallel file loading
     struct FileData {
-        std::string path;
+        std::filesystem::path path;
         std::vector<uint8_t> data;
     };
 
 private:
     static float computeMinZ(const std::vector<MeshData>& meshes);
-    static std::vector<FileData> loadFilesParallel(const std::vector<std::string>& paths);
+    static std::vector<FileData> loadFilesParallel(const std::vector<std::filesystem::path>& paths);
 
     // Optimized string utilities
     static std::string toLower(std::string_view s);
     static void toLowerInPlace(std::string& s);
 
 public:
-    // Memory-mapped file reading
-    static std::vector<uint8_t> readFileMapped(const std::string& path);
+    // Memory-mapped file reading (fs::path so non-ASCII (e.g. Chinese) paths work)
+    static std::vector<uint8_t> readFileMapped(const std::filesystem::path& path);
 
     // Static texture cache shared across model loads
     struct CachedTexture {

@@ -136,32 +136,28 @@ MdlParser::ParsedMdl MdlParser::parse(const std::vector<uint8_t>& data) {
         throw std::runtime_error("Invalid MDL signature (expected IDST)");
 
     // Parse cdTextures
-    if (h.numcdtextures > 0 && h.cdtextureindex > 0 && h.cdtextureindex < static_cast<int>(size)) {
+    // Source 2013 (used by GMod mdllib) semantics: mstudiocdtexture_t::sznameindex is
+    // an ABSOLUTE file offset, and all sub-tables live inside [0, dataLength). Prefer
+    // absolute bounded by dataLength; fall back to relative-to-cdtextureindex only for
+    // third-party/compat files that encode relative names.
+    int cdDataEnd = std::min<int>(dataLength > 0 ? dataLength : static_cast<int>(size), static_cast<int>(size));
+    if (h.numcdtextures > 0 && h.cdtextureindex > 0 && h.cdtextureindex < cdDataEnd) {
         int texDirOff = h.cdtextureindex;
         for (int i = 0; i < h.numcdtextures; i++) {
-            if (texDirOff + 4 > static_cast<int>(size)) break;
+            if (texDirOff + 4 > cdDataEnd) break;
             int strOff = readInt(raw, texDirOff + 0);
             texDirOff += 4;
-            if (strOff > 0 && strOff < static_cast<int>(size) - 1) {
-                // cdtexture nameOff convention varies by compiler:
-                // - studiomdl / standard SDK: absolute offset
-                // - Crowbar / some decompilers: relative offset from cdtexture array base
-                // - Some community tools: relative offset from entry itself
-                // Heuristic: small nameOff (< 256 or < cdIndex) is likely relative;
-                // large nameOff is likely absolute.
-                bool likelyRelative = (strOff < 256) || (strOff < h.cdtextureindex);
-                std::string path;
-                if (likelyRelative) {
-                    path = readStringAt(raw, h.cdtextureindex + strOff, size);
-                    if (path.empty()) path = readStringAt(raw, strOff, size);
-                } else {
-                    path = readStringAt(raw, strOff, size);
-                    if (path.empty() && strOff < static_cast<int>(size) - 1)
-                        path = readStringAt(raw, h.cdtextureindex + strOff, size);
-                }
-                if (!path.empty()) {
-                    result.cdTextures.push_back(path);
-                }
+            std::string path;
+            // Absolute offset, bounded by dataLength
+            if (strOff > 0 && strOff < cdDataEnd - 1) {
+                path = readStringAt(raw, strOff, cdDataEnd);
+            }
+            // Relative-to-array-base fallback for compat files
+            if (path.empty() && strOff > 0 && (h.cdtextureindex + strOff) < cdDataEnd - 1) {
+                path = readStringAt(raw, h.cdtextureindex + strOff, cdDataEnd);
+            }
+            if (!path.empty()) {
+                result.cdTextures.push_back(path);
             } else {
                 result.cdTextures.emplace_back();
             }
@@ -183,12 +179,20 @@ MdlParser::ParsedMdl MdlParser::parse(const std::vector<uint8_t>& data) {
             tex.viewportY = readInt(raw, texEntryBase + 20);
             texOff += TEXTURE_ENTRY_SIZE;
 
-            // Read name from nameOffset (relative to the texture entry, like Java parser)
+            // Read name from nameOffset. Empirically verified against a real GMod
+            // MDL (chiffongothictacmaid, v49): every one of the 24 texture
+            // sznameindex values resolves to the correct texture name ONLY when
+            // interpreted as RELATIVE to the texture entry base (entry + nameOffset),
+            // matching how Crowbar writes GMod models. Absolute is used only as a
+            // fallback for unusual/third-party models that embed absolute offsets.
             std::string texName;
             if (tex.nameOffset > 0) {
-                int absNameOff = texEntryBase + tex.nameOffset;
-                if (absNameOff > 0 && absNameOff < static_cast<int>(size)) {
-                    texName = readStringAt(raw, absNameOff, size);
+                int relNameOff = texEntryBase + tex.nameOffset;
+                if (relNameOff > 0 && relNameOff < static_cast<int>(size)) {
+                    texName = readStringAt(raw, relNameOff, size);
+                }
+                if (texName.empty() && tex.nameOffset < static_cast<int>(size)) {
+                    texName = readStringAt(raw, tex.nameOffset, size);
                 }
             }
             if (texName.empty()) {
@@ -277,9 +281,12 @@ MdlParser::ParsedMdl MdlParser::parse(const std::vector<uint8_t>& data) {
                         }
                     }
 
-                    // Parse eyeballs
+                    // Parse eyeballs. mstudiomodel_t::eyeballindex is RELATIVE to the
+                    // model base (same convention as meshindex), not a file-absolute
+                    // offset. Treating it as absolute read unrelated bytes for any
+                    // eye-bearing GMod model.
                     if (mdl.eyeballindex > 0 && mdl.numeyeballs > 0) {
-                        int eyeOff = mdl.eyeballindex;
+                        int eyeOff = modelBase + mdl.eyeballindex;
                         for (int ei = 0; ei < mdl.numeyeballs; ei++) {
                             if (eyeOff + EYEBALL_SIZE > static_cast<int>(size)) break;
                             StudioEyeball eye;
@@ -346,21 +353,25 @@ MdlParser::ParsedMdl MdlParser::parse(const std::vector<uint8_t>& data) {
     }
 
     // Parse include models
+    // Source 2013 mstudio_include_t::sznameindex is an ABSOLUTE file offset, bounded by
+    // dataLength. Try absolute first; fall back to relative-to-entry for compat files.
     if (h.numincludemodels > 0 && h.includemodelindex > 0) {
+        int incDataEnd = std::min<int>(dataLength > 0 ? dataLength : static_cast<int>(size), static_cast<int>(size));
         int incOff = h.includemodelindex;
         for (int i = 0; i < h.numincludemodels; i++) {
-            if (incOff + 4 > static_cast<int>(size)) break;
+            if (incOff + 4 > incDataEnd) break;
             int nameOff = readInt(raw, incOff);
             int incBase = incOff;
             incOff += 4;
-            if (nameOff > 0 && nameOff < static_cast<int>(size) - 1) {
-                // Try absolute offset first, then fall back to relative to the entry base
-                std::string path = readStringAt(raw, nameOff, size);
-                if (path.empty() && nameOff < static_cast<int>(size) - 1)
-                    path = readStringAt(raw, incBase + nameOff, size);
-                if (!path.empty())
-                    result.includeModels.push_back(path);
+            std::string path;
+            if (nameOff > 0 && nameOff < incDataEnd - 1) {
+                path = readStringAt(raw, nameOff, incDataEnd);
             }
+            if (path.empty() && nameOff > 0 && (incBase + nameOff) < incDataEnd - 1) {
+                path = readStringAt(raw, incBase + nameOff, incDataEnd);
+            }
+            if (!path.empty())
+                result.includeModels.push_back(path);
         }
     }
 

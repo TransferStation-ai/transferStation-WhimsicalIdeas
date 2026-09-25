@@ -97,6 +97,10 @@ public class ModelDebugScreen extends Screen {
     // Validation warnings
     private List<String> validationWarnings = List.of();
 
+    private final List<Integer> uiBodyGroupChoices = new ArrayList<>();
+    private long bodyGroupStatusTime;
+    private String bodyGroupStatus = "";
+
     public ModelDebugScreen(Screen parent) {
         super(Component.translatable("gui.transferstation_whimsicalideas.model_debug"));
         this.parent = parent;
@@ -262,9 +266,19 @@ public class ModelDebugScreen extends Screen {
 
     private void onModelReady() {
         if (model != null) {
+            syncBodyGroupChoicesFromModel();
             viewport.setModel(model);
             float[][] matrices = AnimationProcessor.getReferencePoseBoneTransforms(model);
             viewport.setBoneMatrices(matrices);
+        }
+    }
+
+    private void syncBodyGroupChoicesFromModel() {
+        uiBodyGroupChoices.clear();
+        if (model == null) return;
+        for (int i = 0; i < model.bodyParts.size(); i++) {
+            int v = i < model.bodyGroupChoices.size() ? model.bodyGroupChoices.get(i) : -1;
+            uiBodyGroupChoices.add(v);
         }
     }
 
@@ -645,6 +659,11 @@ public class ModelDebugScreen extends Screen {
             graphics.drawString(font, exportStatus, 10, height - 40, 0x55FF55);
         }
 
+        // Bodygroup status
+        if (!bodyGroupStatus.isEmpty() && System.currentTimeMillis() - bodyGroupStatusTime < 4000) {
+            graphics.drawString(font, bodyGroupStatus, 10, height - 28, 0x55CCFF);
+        }
+
         // Search hint
         graphics.drawString(font, "[F] Filter:", panelX, panelY - 12, 0x666666);
 
@@ -802,8 +821,18 @@ public class ModelDebugScreen extends Screen {
                 for (int bpIdx = 0; bpIdx < model.bodyParts.size(); bpIdx++) {
                     SourceModelData.BodyPartInfo bp = model.bodyParts.get(bpIdx);
                     lines.add(row("  " + bp.name + " (" + bp.numModels + " models @base " + bp.baseIndex + ")", "", "dddddd"));
+                    int choice = bpIdx < uiBodyGroupChoices.size() ? uiBodyGroupChoices.get(bpIdx) : -1;
+                    if (choice < 0) {
+                        choice = firstNonEmptyModelInBodyPart(bpIdx);
+                    }
                     if (!bp.modelNames.isEmpty()) {
-                        lines.add(row("    models " + String.join(", ", bp.modelNames), "", "55ccff"));
+                        for (int mo = 0; mo < bp.modelNames.size(); mo++) {
+                            boolean active = (mo == choice);
+                            String label = active
+                                    ? ("    > " + bp.modelNames.get(mo) + " [ON]")
+                                    : ("    " + bp.modelNames.get(mo));
+                            lines.add(row(label, "{{bg|" + bpIdx + "|" + mo + "|" + bp.numModels + "}}", active ? "55ff55" : "55ccff"));
+                        }
                     }
                     int meshCount = 0;
                     int vertCount = 0;
@@ -1006,6 +1035,19 @@ public class ModelDebugScreen extends Screen {
         return Boolean.TRUE.equals(sectionCollapsed.get(sectionKey));
     }
 
+    private int firstNonEmptyModelInBodyPart(int bpIdx) {
+        if (model != null && model.retainedMdl != null) {
+            int ordinal = 0;
+            for (MdlDataTypes.Model m : model.retainedMdl.models) {
+                if (m.bodypartIndex == bpIdx) {
+                    if (m.nummeshes > 0) return ordinal;
+                    ordinal++;
+                }
+            }
+        }
+        return 0;
+    }
+
     // ==================== CLICK HANDLING (sections + models) ====================
 
     @Override
@@ -1064,6 +1106,18 @@ public class ModelDebugScreen extends Screen {
                         sectionCollapsed.put(sectionTitle, !current);
                         return true;
                     }
+                    // Bodygroup sub-model selection
+                    if (kv.length >= 2 && kv[1] != null && kv[1].startsWith("{{bg|")) {
+                        String[] parts = kv[1].substring(5, kv[1].length() - 2).split("\\|");
+                        if (parts.length >= 3) {
+                            try {
+                                int bpIdx = Integer.parseInt(parts[0]);
+                                int ordinal = Integer.parseInt(parts[1]);
+                                selectBodyGroupSubModel(bpIdx, ordinal);
+                                return true;
+                            } catch (NumberFormatException ignored) {}
+                        }
+                    }
                     // Model selection
                     if (kv[0].startsWith("  ") || kv[0].startsWith("> ") || kv[0].startsWith("= ")) {
                         int index = clickOnPackageEntry(kv);
@@ -1077,6 +1131,21 @@ public class ModelDebugScreen extends Screen {
         }
 
         return super.mouseClicked(mouseX, mouseY, button);
+    }
+
+    private void selectBodyGroupSubModel(int bpIdx, int ordinal) {
+        if (model == null || bpIdx < 0 || bpIdx >= model.bodyParts.size()) return;
+        if (ordinal < 0 || ordinal >= model.bodyParts.get(bpIdx).numModels) return;
+        while (uiBodyGroupChoices.size() <= bpIdx) uiBodyGroupChoices.add(-1);
+        if (uiBodyGroupChoices.get(bpIdx) == ordinal) return;
+        uiBodyGroupChoices.set(bpIdx, ordinal);
+        boolean ok = ModelLoadManager.applyBodyGroupChoices(model, uiBodyGroupChoices);
+        bodyGroupStatus = (ok ? "bodygroup " + bpIdx + " -> " + ordinal : "apply failed") + " meshes=" + model.meshes.size();
+        bodyGroupStatusTime = System.currentTimeMillis();
+        if (ok) {
+            float[][] matrices = AnimationProcessor.getReferencePoseBoneTransforms(model);
+            viewport.setBoneMatrices(matrices);
+        }
     }
 
     private int clickOnPackageEntry(String[] kv) {

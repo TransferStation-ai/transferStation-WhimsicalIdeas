@@ -28,6 +28,26 @@ namespace fs = std::filesystem;
 std::unordered_map<std::string, ModelLoader::CachedTexture> ModelLoader::s_textureCache;
 std::mutex ModelLoader::s_cacheMutex;
 
+// JNI GetStringUTFChars hands us UTF-8 bytes as a std::string. On Windows the
+// narrow (ANSI "char") path API corrupts non-ASCII paths (e.g. Chinese folder
+// names), so every filesystem entry point must go through a UTF-8 aware
+// fs::path. fs::path(const char8_t*) keeps the UTF-8 bytes verbatim.
+static fs::path utf8ToPath(const std::string& s) {
+    return fs::path(std::u8string(
+        reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
+
+#ifdef _WIN32
+static std::wstring utf8ToWide(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    if (wlen <= 0) return std::wstring();
+    std::wstring w(wlen - 1, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &w[0], wlen);
+    return w;
+}
+#endif
+
 // Safe unaligned reads
 static inline uint16_t readUint16(const uint8_t* buf, int offset) {
     uint16_t v; memcpy(&v, buf + offset, sizeof(uint16_t)); return v;
@@ -51,7 +71,7 @@ struct VmtInfo {
     bool hasColorTint = false;
 };
 
-static VmtInfo parseVmtMaterial(const std::string& vmtPath) {
+static VmtInfo parseVmtMaterial(const fs::path& vmtPath) {
     VmtInfo info;
     std::ifstream file(vmtPath);
     if (!file) return info;
@@ -182,13 +202,15 @@ std::string ModelLoader::toLower(std::string_view s) {
     return r;
 }
 
-// Memory-mapped file reading for large files
-std::vector<uint8_t> ModelLoader::readFileMapped(const std::string& path) {
+// Memory-mapped file reading for large files. path is an fs::path so non-ASCII
+// (e.g. Chinese) folder names work on Windows: CreateFileW + wide string.
+std::vector<uint8_t> ModelLoader::readFileMapped(const fs::path& path) {
 #ifdef _WIN32
-    HANDLE hFile = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    std::wstring wpath = path.wstring();
+    HANDLE hFile = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) {
-        throw std::runtime_error("Cannot open file: " + path);
+        throw std::runtime_error("Cannot open file: " + path.string());
     }
 
     LARGE_INTEGER liSize;
@@ -197,14 +219,14 @@ std::vector<uint8_t> ModelLoader::readFileMapped(const std::string& path) {
 
     if (fileSize > 512ULL * 1024 * 1024) {
         CloseHandle(hFile);
-        throw std::runtime_error("File too large: " + path);
+        throw std::runtime_error("File too large: " + path.string());
     }
 
-    HANDLE hMapping = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    HANDLE hMapping = CreateFileMappingW(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (!hMapping) {
         CloseHandle(hFile);
         std::ifstream file(path, std::ios::binary | std::ios::ate);
-        if (!file) throw std::runtime_error("Cannot open file: " + path);
+        if (!file) throw std::runtime_error("Cannot open file: " + path.string());
         fileSize = static_cast<size_t>(file.tellg());
         file.seekg(0);
         std::vector<uint8_t> data(fileSize);
@@ -217,7 +239,7 @@ std::vector<uint8_t> ModelLoader::readFileMapped(const std::string& path) {
         CloseHandle(hMapping);
         CloseHandle(hFile);
         std::ifstream file(path, std::ios::binary | std::ios::ate);
-        if (!file) throw std::runtime_error("Cannot open file: " + path);
+        if (!file) throw std::runtime_error("Cannot open file: " + path.string());
         fileSize = static_cast<size_t>(file.tellg());
         file.seekg(0);
         std::vector<uint8_t> data(fileSize);
@@ -235,7 +257,7 @@ std::vector<uint8_t> ModelLoader::readFileMapped(const std::string& path) {
     return data;
 #else
     std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file) throw std::runtime_error("Cannot open file: " + path);
+    if (!file) throw std::runtime_error("Cannot open file: " + path.string());
     size_t fileSize = static_cast<size_t>(file.tellg());
     file.seekg(0);
     std::vector<uint8_t> data(fileSize);
@@ -245,12 +267,12 @@ std::vector<uint8_t> ModelLoader::readFileMapped(const std::string& path) {
 }
 
 // Parallel file loading
-std::vector<ModelLoader::FileData> ModelLoader::loadFilesParallel(const std::vector<std::string>& paths) {
+std::vector<ModelLoader::FileData> ModelLoader::loadFilesParallel(const std::vector<fs::path>& paths) {
     std::vector<std::future<FileData>> futures;
     futures.reserve(paths.size());
 
     for (const auto& path : paths) {
-        futures.push_back(std::async(std::launch::async, [&path]() -> FileData {
+        futures.push_back(std::async(std::launch::async, [path]() -> FileData {
             return FileData{path, readFileMapped(path)};
         }));
     }
@@ -263,8 +285,9 @@ std::vector<ModelLoader::FileData> ModelLoader::loadFilesParallel(const std::vec
     return results;
 }
 
-// Load common image with GDI+ fallback
-static bool loadCommonImage(const std::string& imagePath, std::vector<uint8_t>& outRgba, int& outW, int& outH) {
+// Load common image with GDI+ fallback. Takes an fs::path so non-ASCII
+// (e.g. Chinese) folder names survive the GDI+ wide-char open.
+static bool loadCommonImage(const fs::path& imagePath, std::vector<uint8_t>& outRgba, int& outW, int& outH) {
 #ifdef _WIN32
     static bool gdiplusInitialized = false;
     static ULONG_PTR gdiplusToken = 0;
@@ -277,11 +300,7 @@ static bool loadCommonImage(const std::string& imagePath, std::vector<uint8_t>& 
 
     if (!gdiplusInitialized) return false;
 
-    int wideLen = MultiByteToWideChar(CP_UTF8, 0, imagePath.c_str(), -1, nullptr, 0);
-    if (wideLen <= 0) return false;
-    std::wstring widePath(wideLen, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, imagePath.c_str(), -1, &widePath[0], wideLen);
-
+    std::wstring widePath = imagePath.wstring();
     Gdiplus::Bitmap bitmap(widePath.c_str());
     if (bitmap.GetLastStatus() != Gdiplus::Ok) return false;
 
@@ -347,7 +366,7 @@ void ModelLoader::clearTextureCache() {
 
 // Discover textures with caching (parallel)
 static void discoverTextures(
-    const std::string& materialsDir,
+    const fs::path& materialsDir,
     std::unordered_map<std::string, std::string>& materialToTexture,
     std::unordered_map<std::string, VmtInfo>& vmtInfoMap,
     std::string& defaultTexture,
@@ -370,11 +389,10 @@ static void discoverTextures(
 
     // Parse VMT files (fast, sequential)
     for (auto& path : vmtFiles) {
-        VmtInfo vmtInfo = parseVmtMaterial(path.string());
+        VmtInfo vmtInfo = parseVmtMaterial(path);
         if (!vmtInfo.baseTexture.empty()) {
             fs::path relPath = fs::relative(path, materialsDir);
-            std::string matName = relPath.string();
-            std::replace(matName.begin(), matName.end(), '\\', '/');
+            std::string matName = relPath.generic_string();
             if (matName.size() >= 4) matName = matName.substr(0, matName.size() - 4);
 
             materialToTexture[matName] = vmtInfo.baseTexture;
@@ -395,8 +413,7 @@ static void discoverTextures(
             auto& path = vtfFiles[idx];
 
             fs::path relPath = fs::relative(path, materialsDir);
-            std::string texPath = relPath.string();
-            std::replace(texPath.begin(), texPath.end(), '\\', '/');
+            std::string texPath = relPath.generic_string();
             if (texPath.size() >= 4) texPath = texPath.substr(0, texPath.size() - 4);
 
             // Check cache first
@@ -413,7 +430,7 @@ static void discoverTextures(
             }
 
             try {
-                auto vtfData = ModelLoader::readFileMapped(path.string());
+                auto vtfData = ModelLoader::readFileMapped(path);
                 auto decoded = vtf::VtfDecoder::decode(vtfData);
 
                 cacheTexture(texPath,
@@ -437,7 +454,7 @@ static void discoverTextures(
                     if (fs::exists(fbPath)) {
                         std::vector<uint8_t> rgba;
                         int w = 0, h = 0;
-                        if (loadCommonImage(fbPath.string(), rgba, w, h) && w > 0 && h > 0) {
+                        if (loadCommonImage(fbPath, rgba, w, h) && w > 0 && h > 0) {
                             cacheTexture(texPath, std::vector<uint8_t>(rgba), w, h);
                             std::lock_guard<std::mutex> lock(texDataMutex);
                             ModelLoader::TextureData td;
@@ -476,7 +493,7 @@ static void discoverTextures(
 
         std::vector<uint8_t> rgba;
         int w = 0, h = 0;
-        if (loadCommonImage(path.string(), rgba, w, h) && w > 0 && h > 0) {
+        if (loadCommonImage(path, rgba, w, h) && w > 0 && h > 0) {
             cacheTexture(texPath, std::vector<uint8_t>(rgba), w, h);
             ModelLoader::TextureData td;
             td.name = texPath;
@@ -504,17 +521,17 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromDirectory(
     model->numSkinFamilies = 0;
     model->cacheKey = baseDir + "|" + modelName;
 
-    std::string pkgDir = baseDir + "/" + modelName;
+    fs::path pkgDir = utf8ToPath(baseDir) / utf8ToPath(modelName);
 
     if (!fs::exists(pkgDir)) {
-        throw std::runtime_error("Model directory not found: " + pkgDir);
+        throw std::runtime_error("Model directory not found: " + pkgDir.string());
     }
 
-    // Collect file paths
-    std::string mdlPath, vvdPath, vtxPath, smdPath;
-    std::string materialsDir;
-    std::vector<std::string> allFiles;
-    std::vector<std::string> luaPaths;
+    // Collect file paths (fs::path so non-ASCII paths survive)
+    fs::path mdlPath, vvdPath, vtxPath, smdPath;
+    fs::path materialsDir;
+    std::vector<fs::path> allFiles;
+    std::vector<fs::path> luaPaths;
 
     // GMod model packs (e.g. 0v0NekoWork*) keep the player body under models/pm
     // or models/npc, first-person hands under models/arms and props under
@@ -529,15 +546,15 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromDirectory(
     // "pm/npc" alphabetically), so grouping by directory and matching base names
     // keeps the MDL/VVD/VTX trio from a single folder and never mixes variants.
     struct DirFiles {
-        std::vector<std::string> mdls, vvds, vtxs;
+        std::vector<fs::path> mdls, vvds, vtxs;
     };
     std::map<std::string, DirFiles> filesByDir;
     // Canonical base name for trio pairing: lowercase and, for VTX files,
     // strip the trailing ".dx90" so "ChiffonGothicTacMaid.dx90.vtx" pairs with
     // "chiffongothictacmaid.mdl"/".vvd" (GMod packs mix casing freely). Mirrors
     // how model_diagnostics.cpp and the Source engine treat these as one base.
-    auto canonicalBase = [](const std::string& filePath) -> std::string {
-        std::string name = fs::path(filePath).stem().string();
+    auto canonicalBase = [](const fs::path& filePath) -> std::string {
+        std::string name = filePath.stem().string();
         std::transform(name.begin(), name.end(), name.begin(), ::tolower);
         const std::string dx90 = ".dx90";
         if (name.size() > dx90.size() &&
@@ -554,13 +571,13 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromDirectory(
 
         if (lowerName.ends_with(".mdl") || lowerName.ends_with(".vvd") || lowerName.ends_with(".dx90.vtx")) {
             DirFiles& df = filesByDir[entry.path().parent_path().string()];
-            if (lowerName.ends_with(".mdl")) df.mdls.push_back(entry.path().string());
-            else if (lowerName.ends_with(".vvd")) df.vvds.push_back(entry.path().string());
-            else if (lowerName.ends_with(".dx90.vtx")) df.vtxs.push_back(entry.path().string());
+            if (lowerName.ends_with(".mdl")) df.mdls.push_back(entry.path());
+            else if (lowerName.ends_with(".vvd")) df.vvds.push_back(entry.path());
+            else if (lowerName.ends_with(".dx90.vtx")) df.vtxs.push_back(entry.path());
         } else if (lowerName.ends_with(".lua")) {
-            luaPaths.push_back(entry.path().string());
+            luaPaths.push_back(entry.path());
         } else if (lowerName.ends_with(".smd")) {
-            if (smdPath.empty()) smdPath = entry.path().string();
+            if (smdPath.empty()) smdPath = entry.path();
         }
     }
 
@@ -597,7 +614,7 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromDirectory(
         }
     }
 
-    auto normRel = [](const std::string& abs, const std::string& root) -> std::string {
+    auto normRel = [](const fs::path& abs, const fs::path& root) -> std::string {
         std::string rel = fs::relative(abs, root).generic_string();
         std::transform(rel.begin(), rel.end(), rel.begin(), ::tolower);
         return rel;
@@ -628,7 +645,7 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromDirectory(
             int sc = isRegisteredPlayer ? 3 : (fold == "pm") ? 2 : (fold == "npc") ? 1 : 0;
             if (sc > dirBestScore) {
                 dirBestScore = sc;
-                std::string base = fs::path(mdl).stem().string();
+                std::string base = mdl.stem().string();
                 std::transform(base.begin(), base.end(), base.begin(), ::tolower);
                 // Require a matching .vvd and .dx90.vtx for this base.
                 bool hasVvd = false, hasVtx = false;
@@ -643,14 +660,14 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromDirectory(
 
         int depth = 0;
         for (const auto& comp : fs::relative(dir, pkgDir)) { (void)comp; depth++; }
-        auto findWithBase = [&](const std::vector<std::string>& list, const std::string& base) -> std::string {
+        auto findWithBase = [&](const std::vector<fs::path>& list, const std::string& base) -> fs::path {
             for (const auto& p : list)
                 if (canonicalBase(p) == base) return p;
-            return "";
+            return fs::path();
         };
-        std::string chosenMdl = findWithBase(t.mdls, bestBase);
-        std::string chosenVvd = findWithBase(t.vvds, bestBase);
-        std::string chosenVtx = findWithBase(t.vtxs, bestBase);
+        fs::path chosenMdl = findWithBase(t.mdls, bestBase);
+        fs::path chosenVvd = findWithBase(t.vvds, bestBase);
+        fs::path chosenVtx = findWithBase(t.vtxs, bestBase);
         if (chosenMdl.empty() || chosenVvd.empty() || chosenVtx.empty()) continue;
 
         if (dirBestScore > bestScore || (dirBestScore == bestScore && (bestDepth < 0 || depth < bestDepth))) {
@@ -665,7 +682,7 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromDirectory(
     }
 
     // Load model files in parallel
-    std::vector<std::string> filesToLoad;
+    std::vector<fs::path> filesToLoad;
     if (!mdlPath.empty()) filesToLoad.push_back(mdlPath);
     if (!vvdPath.empty()) filesToLoad.push_back(vvdPath);
     if (!vtxPath.empty()) filesToLoad.push_back(vtxPath);
@@ -758,14 +775,13 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromDirectory(
     }
 
     // Find materials directory (walk up to find shared materials folder)
-    fs::path pkgDirPath(pkgDir);
-    materialsDir = (pkgDirPath / "materials").string();
+    materialsDir = pkgDir / "materials";
     if (!fs::exists(materialsDir)) {
-        fs::path ancestor = pkgDirPath.parent_path();
+        fs::path ancestor = pkgDir.parent_path();
         while (!ancestor.empty()) {
             fs::path candidate = ancestor / "materials";
             if (fs::exists(candidate)) {
-                materialsDir = candidate.string();
+                materialsDir = candidate;
                 break;
             }
             ancestor = ancestor.parent_path();
@@ -779,7 +795,7 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromDirectory(
     if (!mdlData.empty()) {
         parsedMdl = MdlParser::parse(mdlData);
     } else {
-        throw std::runtime_error("No .mdl file found in " + pkgDir);
+        throw std::runtime_error("No .mdl file found in " + pkgDir.string());
     }
 
     // Populate bodypart metadata
@@ -814,7 +830,7 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromDirectory(
     if (!vvdData.empty()) {
         parsedVvd = VvdParser::parse(vvdData);
     } else {
-        throw std::runtime_error("No .vvd file found in " + pkgDir);
+        throw std::runtime_error("No .vvd file found in " + pkgDir.string());
     }
 
     // Parse VTX
@@ -822,7 +838,7 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromDirectory(
     if (!vtxData.empty()) {
         parsedVtx = VtxParser::parse(vtxData);
     } else {
-        throw std::runtime_error("No .dx90.vtx file found in " + pkgDir);
+        throw std::runtime_error("No .dx90.vtx file found in " + pkgDir.string());
     }
 
     // Pre-allocate mesh vectors
@@ -1016,12 +1032,12 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromDirectory(
 
 // SMD fallback loader
 std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromSmd(
-    const std::string& pkgDir,
-    const std::string& smdPath,
-    const std::string& materialsDir)
+    const fs::path& pkgDir,
+    const fs::path& smdPath,
+    const fs::path& materialsDir)
 {
     auto model = std::make_unique<LoadedModel>();
-    model->name = fs::path(smdPath).stem().string();
+    model->name = smdPath.stem().string();
     model->modelScale = 1.0f;
     model->hasSkinData = false;
     model->minZ = 0.0f;
@@ -1036,7 +1052,7 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromSmd(
     std::vector<SmdTriangle> smdTriangles;
 
     std::ifstream file(smdPath);
-    if (!file) throw std::runtime_error("Cannot open SMD file: " + smdPath);
+    if (!file) throw std::runtime_error("Cannot open SMD file: " + smdPath.string());
 
     std::string line;
     int section = 0;
@@ -1087,7 +1103,7 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromSmd(
     }
 
     if (smdTriangles.empty())
-        throw std::runtime_error("SMD file has no triangles: " + smdPath);
+        throw std::runtime_error("SMD file has no triangles: " + smdPath.string());
 
     // Build meshes from triangles
     std::unordered_map<std::string, std::vector<MeshVertex>> meshVerts;
@@ -1112,16 +1128,15 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromSmd(
     }
 
     // Load textures if materials directory exists
-    std::string smdMaterialsDir_str = materialsDir;
-    if (smdMaterialsDir_str.empty()) {
-        fs::path pkgDirPath(pkgDir);
-        smdMaterialsDir_str = (pkgDirPath / "materials").string();
-        if (!fs::exists(smdMaterialsDir_str)) {
-            fs::path ancestor = pkgDirPath.parent_path();
+    fs::path smdMaterialsDir = materialsDir;
+    if (smdMaterialsDir.empty()) {
+        smdMaterialsDir = pkgDir / "materials";
+        if (!fs::exists(smdMaterialsDir)) {
+            fs::path ancestor = pkgDir.parent_path();
             while (!ancestor.empty()) {
                 fs::path candidate = ancestor / "materials";
                 if (fs::exists(candidate)) {
-                    smdMaterialsDir_str = candidate.string();
+                    smdMaterialsDir = candidate;
                     break;
                 }
                 ancestor = ancestor.parent_path();
@@ -1129,12 +1144,12 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromSmd(
         }
     }
 
-    if (!smdMaterialsDir_str.empty() && fs::exists(smdMaterialsDir_str)) {
+    if (!smdMaterialsDir.empty() && fs::exists(smdMaterialsDir)) {
         std::unordered_map<std::string, std::string> matToTex;
         std::unordered_map<std::string, VmtInfo> vmtInfoMap;
         std::string defaultTexName;
         std::vector<TextureData> texDataList;
-        discoverTextures(smdMaterialsDir_str, matToTex, vmtInfoMap, defaultTexName, texDataList);
+        discoverTextures(smdMaterialsDir, matToTex, vmtInfoMap, defaultTexName, texDataList);
 
         std::unordered_map<std::string, int> texNameToIdx;
         for (int i = 0; i < static_cast<int>(texDataList.size()); i++) {
@@ -1200,7 +1215,8 @@ std::vector<MeshData> ModelLoader::buildMeshes(
     const MdlParser::ParsedMdl& mdl,
     const VvdParser::ParsedVvd& vvd,
     const VtxParser::ParsedVtx& vtx,
-    int lodLevel
+    int lodLevel,
+    const std::vector<int>& bodyGroupChoices
 ) {
     std::vector<MeshData> result;
 
@@ -1259,15 +1275,50 @@ std::vector<MeshData> ModelLoader::buildMeshes(
         int numVvdVerts = static_cast<int>(vvdVerts.size());
         bool vvdTightlyPacked = vvd.fixups.empty();
         int vvdAccumBase = 0;
-        std::vector<bool> bodygroupActiveModelSeen(numBodyParts > 0 ? numBodyParts : 1, false);
+
+        // Determine the chosen sub-model ordinal per bodypart (GMod SetBodygroup).
+        // Each bodypart maps to one bodygroup; the choice is the in-bodypart ordinal
+        // of the sub-model to render (e.g. Bra vs Bra_up vs Bra_down). Default (or an
+        // invalid/empty choice) resolves to the first model with geometry, preserving
+        // the historical "first non-empty model per bodypart" behavior.
+        std::vector<int> chosenOrdinalPerBp(numBodyParts > 0 ? numBodyParts : 1, 0);
         for (int bpIdx = 0; bpIdx < numBodyParts; bpIdx++) {
+            int firstNonEmpty = 0;
+            int geometryOrdinal = 0;      // ordinal of models that carry geometry
+            int queriedIdx = (static_cast<int>(bodyGroupChoices.size()) > bpIdx &&
+                              bodyGroupChoices[bpIdx] >= 0) ? bodyGroupChoices[bpIdx] : -1;
+            int chosen = -1;
+            // First pass: discover geometry-bearing ordinals so the default equals the
+            // first non-empty model and invalid choices fall back to it.
+            for (int mi = 0; mi < numModels; mi++) {
+                if (mi >= static_cast<int>(mdl.modelBodyPartIndices.size())) continue;
+                if (mdl.modelBodyPartIndices[mi] != bpIdx) continue;
+                const auto& model = mdl.models[mi];
+                if (model.nummeshes > 0) {
+                    if (firstNonEmpty == 0) firstNonEmpty = geometryOrdinal;
+                    if (chosen < 0) {
+                        if (queriedIdx < 0 || geometryOrdinal == queriedIdx) {
+                            chosen = geometryOrdinal;
+                        }
+                    }
+                }
+                geometryOrdinal++;
+            }
+            if (chosen < 0) chosen = firstNonEmpty;
+            chosenOrdinalPerBp[bpIdx] = chosen;
+        }
+
+        for (int bpIdx = 0; bpIdx < numBodyParts; bpIdx++) {
+            int ordinalInBp = 0;
             for (int mi = 0; mi < numModels; mi++) {
                 if (mi >= static_cast<int>(mdl.modelBodyPartIndices.size())) continue;
                 if (mdl.modelBodyPartIndices[mi] != bpIdx) continue;
                 const auto& model = mdl.models[mi];
 
-                bool shadowOnly = bodygroupActiveModelSeen[bpIdx];
-                if (model.nummeshes > 0) bodygroupActiveModelSeen[bpIdx] = true;
+                // Emit geometry only for the chosen sub-model; all other sub-models in
+                // this bodygroup are mutually-exclusive alternatives and are skipped.
+                bool shadowOnly = (ordinalInBp != chosenOrdinalPerBp[bpIdx]);
+                ordinalInBp++;
 
                 int vvdModelBase;
                 if (vvdTightlyPacked) {

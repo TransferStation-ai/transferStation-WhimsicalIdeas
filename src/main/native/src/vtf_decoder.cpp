@@ -20,6 +20,14 @@ namespace vtf {
 // 解码尺寸上限，防止超大 VTF 撑爆内存与显存 (4096x4096x4 = 64MB)
 constexpr int MAX_TEXTURE_DIM = 4096;
 
+// Canonical Valve IMAGE_FORMAT_* ids (Source SDK imageformat.h),
+// cross-checked against VTFLib's VTFImageConvertInfo table and the Source
+// engine imageformat.cpp g_ImageFormatInfo table. An earlier revision of
+// this file used a shifted table (DXT1 was 14 instead of 13, BGRA4444 was
+// 13 instead of 19, ...), which sized mip chains and thumbnails wrongly and
+// decoded block-compressed files as raw formats (solid white / broken
+// alpha). Bit layouts follow the imageformat.h structs: field names are
+// read LSB-first (e.g. BGR565 = B@0-4, G@5-10, R@11-15 = D3DFMT_R5G6B5).
 constexpr int FORMAT_RGBA8888 = 0;
 constexpr int FORMAT_ABGR8888 = 1;
 constexpr int FORMAT_RGB888 = 2;
@@ -29,28 +37,45 @@ constexpr int FORMAT_I8 = 5;
 constexpr int FORMAT_IA88 = 6;
 constexpr int FORMAT_P8 = 7;
 constexpr int FORMAT_A8 = 8;
-constexpr int FORMAT_BGRX8888 = 10;
-constexpr int FORMAT_BGR565 = 11;
-constexpr int FORMAT_BGRA4444 = 13;
-constexpr int FORMAT_DXT1 = 14;
-constexpr int FORMAT_DXT3 = 15;
-constexpr int FORMAT_DXT5 = 16;
-constexpr int FORMAT_DXT1_ONEBITALPHA = 19;
-constexpr int FORMAT_BGRA5551 = 20;
-constexpr int FORMAT_RGBA16F = 23;
-constexpr int FORMAT_RGB32F = 24;
-constexpr int FORMAT_RGBA16161616F = 25;
-constexpr int FORMAT_RG1616F = 26;
-constexpr int FORMAT_RG32F = 27;
-constexpr int FORMAT_RGB161616F = 28;
-constexpr int FORMAT_BC6H = 29;
-constexpr int FORMAT_BC7 = 30;
+constexpr int FORMAT_RGB888_BLUESCREEN = 9;
+constexpr int FORMAT_BGR888_BLUESCREEN = 10;
+constexpr int FORMAT_ARGB8888 = 11;
+constexpr int FORMAT_BGRA8888 = 12;
+constexpr int FORMAT_DXT1 = 13;
+constexpr int FORMAT_DXT3 = 14;
+constexpr int FORMAT_DXT5 = 15;
+constexpr int FORMAT_BGRX8888 = 16;
+constexpr int FORMAT_BGR565 = 17;
+constexpr int FORMAT_BGRX5551 = 18;
+constexpr int FORMAT_BGRA4444 = 19;
+constexpr int FORMAT_DXT1_ONEBITALPHA = 20;
+constexpr int FORMAT_BGRA5551 = 21;
+constexpr int FORMAT_UV88 = 22;
+constexpr int FORMAT_UVWQ8888 = 23;
+constexpr int FORMAT_RGBA16161616F = 24;
+constexpr int FORMAT_RGBA16161616 = 25;
+constexpr int FORMAT_UVLX8888 = 26;
+constexpr int FORMAT_R32F = 27;
+constexpr int FORMAT_RGB323232F = 28;
+constexpr int FORMAT_RGBA32323232F = 29;
+// 30-36 are depth/stencil formats, never stored as VTF image data.
+constexpr int FORMAT_ATI2N = 37;
+constexpr int FORMAT_ATI1N = 38;
+// imageformat.h has no BC6H/BC7; these ids are VTFLib extensions
+// (VTFLib enum continues: 69=R8, 70=BC7, 71=BC6H, 72=BC4, 73=BC5).
+constexpr int FORMAT_BC7 = 70;
+constexpr int FORMAT_BC6H = 71;
 
-// RGB565 to 8-bit per channel
+// RGB565 to 8-bit per channel - BC1 standard endpoint expansion by bit
+// replication (hardware/D3D reference behavior; *255/31 floors and is off
+// by 1 for some values).
 void VtfDecoder::rgb565To888(uint16_t c, uint8_t& r, uint8_t& g, uint8_t& b) {
-    r = static_cast<uint8_t>(((c >> 11) & 0x1F) * 255 / 31);
-    g = static_cast<uint8_t>(((c >> 5) & 0x3F) * 255 / 63);
-    b = static_cast<uint8_t>((c & 0x1F) * 255 / 31);
+    uint16_t r5 = (c >> 11) & 0x1F;
+    uint16_t g6 = (c >> 5) & 0x3F;
+    uint16_t b5 = c & 0x1F;
+    r = static_cast<uint8_t>((r5 << 3) | (r5 >> 2));
+    g = static_cast<uint8_t>((g6 << 2) | (g6 >> 4));
+    b = static_cast<uint8_t>((b5 << 3) | (b5 >> 2));
 }
 
 // Safe unaligned reads
@@ -180,11 +205,11 @@ VtfDecoder::DecodedTexture VtfDecoder::decode(const std::vector<uint8_t>& data) 
 
     // Compute the total size of all smaller mip levels first so the thumbnail
     // skip below can be clamped to the space actually available in the file.
-    // Some exporters (common in GMOD model packs) write a wrong low-res
-    // thumbnail size in the header — e.g. 16x16 BGRA4444 (512 bytes) when the
-    // real thumbnail is 8x8 (128 bytes) — which shifts every mip level and
-    // garbles the full-res pixels (DXT alpha channels then read garbage and
-    // the model renders translucent).
+    // With the canonical IMAGE_FORMAT table above the thumbnail size is
+    // correct (e.g. 8x8 DXT1 = 128 bytes); the clamp stays purely defensive:
+    // a mis-sized header value would shift every mip level and garble the
+    // full-res pixels (DXT alpha channels then read garbage and the model
+    // renders translucent).
     int64_t mipChainBytes = 0;
     for (int i = mipmapCount - 1; i > 0; i--) {
         int mipW = std::max(1, width >> i);
@@ -249,26 +274,25 @@ VtfDecoder::DecodedTexture VtfDecoder::decode(const std::vector<uint8_t>& data) 
             decodeBGR565(rawData.data(), rawSize, width, height, result.rgbaData);
             break;
         case FORMAT_BGRA5551:
-            decodeBGRA5551(rawData.data(), rawSize, width, height, result.rgbaData);
+            decodeBGRA5551(rawData.data(), rawSize, width, height, result.rgbaData, false);
+            break;
+        case FORMAT_BGRX5551:
+            decodeBGRA5551(rawData.data(), rawSize, width, height, result.rgbaData, true);
             break;
         case FORMAT_BGRA4444:
             decodeBGRA4444(rawData.data(), rawSize, width, height, result.rgbaData);
             break;
-        case FORMAT_RGBA16F:
         case FORMAT_RGBA16161616F:
             decodeRGBA16F(rawData.data(), rawSize, width, height, result.rgbaData);
             break;
-        case FORMAT_RGB32F:
+        case FORMAT_RGBA16161616:
+            decodeRGBA16161616(rawData.data(), rawSize, width, height, result.rgbaData);
+            break;
+        case FORMAT_RGB323232F:
             decodeRGB32F(rawData.data(), rawSize, width, height, result.rgbaData);
             break;
-        case FORMAT_RG1616F:
-            decodeRG1616F(rawData.data(), rawSize, width, height, result.rgbaData);
-            break;
-        case FORMAT_RG32F:
-            decodeRG32F(rawData.data(), rawSize, width, height, result.rgbaData);
-            break;
-        case FORMAT_RGB161616F:
-            decodeRGB161616F(rawData.data(), rawSize, width, height, result.rgbaData);
+        case FORMAT_RGBA32323232F:
+            decodeRGBA32323232F(rawData.data(), rawSize, width, height, result.rgbaData);
             break;
         case FORMAT_BC6H:
             decodeBC6H(rawData.data(), rawSize, width, height, result.rgbaData);
@@ -277,6 +301,10 @@ VtfDecoder::DecodedTexture VtfDecoder::decode(const std::vector<uint8_t>& data) 
             decodeBC7(rawData.data(), rawSize, width, height, result.rgbaData);
             break;
         default:
+            // Raw formats (RGBA8888/BGRA8888/ABGR/RGB888/BGR888/UV/etc) and
+            // unsupported ids. ATI1N/ATI2N block decompression is only
+            // implemented on the Java path; falling through here keeps the
+            // native path bounded (wrong colors instead of OOB reads).
             decodeRawRGBA(rawData.data(), rawSize, width, height, result.rgbaData, imageFormat);
             break;
     }
@@ -353,37 +381,41 @@ static void decodeBC7Block(const uint8_t* block, int bx, int by, int width, int 
 
 void VtfDecoder::decodeRawRGBA(const uint8_t* data, size_t srcSize, int width, int height,
                                 std::vector<uint8_t>& rgba, int format) {
+    // Channel order per canonical IMAGE_FORMAT definitions (Valve
+    // imageformat.h structs + VTFLib VTFImageConvertInfo component indices;
+    // names/fields are read LSB-first). Index -1 means the channel is
+    // absent (blue -> 0, alpha -> 255).
+    int iR, iG, iB, iA;
+    switch (format) {
+        case FORMAT_ABGR8888: iR = 3; iG = 2; iB = 1; iA = 0; break; // bytes A,B,G,R
+        case FORMAT_ARGB8888: iR = 3; iG = 0; iB = 1; iA = 2; break; // VTFLib: bytes G,B,A,R
+        case FORMAT_BGRA8888: iR = 2; iG = 1; iB = 0; iA = 3; break; // bytes B,G,R,A (D3DFMT_A8R8G8B8)
+        case FORMAT_BGRX8888: iR = 2; iG = 1; iB = 0; iA = -1; break; // bytes B,G,R,X
+        case FORMAT_BGR888:
+        case FORMAT_BGR888_BLUESCREEN: iR = 2; iG = 1; iB = 0; iA = -1; break;
+        case FORMAT_UV88: iR = 0; iG = 1; iB = -1; iA = -1; break;
+        default: iR = 0; iG = 1; iB = 2; iA = 3; break; // RGBA8888/RGB888/UVWQ/UVLX/unknown
+    }
+    int bpp = getBytesPerPixel(format);
+    if (bpp <= 0) bpp = 4;
     size_t pixels = static_cast<size_t>(width) * height;
-    if (format == FORMAT_RGBA8888 || format == FORMAT_BGRX8888) {
-        size_t copySize = std::min(pixels * 4, srcSize);
-        for (size_t i = 0; i < copySize; i += 4) {
-            rgba[i + 0] = data[i + 0];
-            rgba[i + 1] = data[i + 1];
-            rgba[i + 2] = data[i + 2];
-            rgba[i + 3] = (format == FORMAT_BGRX8888) ? 255 : data[i + 3];
+    for (size_t i = 0; i < pixels; i++) {
+        size_t idx = i * static_cast<size_t>(bpp);
+        size_t dstOff = i * 4;
+        if (idx + static_cast<size_t>(bpp) > srcSize) {
+            rgba[dstOff + 0] = 255;
+            rgba[dstOff + 1] = 255;
+            rgba[dstOff + 2] = 255;
+            rgba[dstOff + 3] = 255;
+            continue;
         }
-    } else if (format == FORMAT_ABGR8888) {
-        size_t copySize = std::min(pixels * 4, srcSize);
-        for (size_t i = 0; i < copySize; i += 4) {
-            rgba[i + 0] = data[i + 3];
-            rgba[i + 1] = data[i + 2];
-            rgba[i + 2] = data[i + 1];
-            rgba[i + 3] = data[i + 0];
-        }
-    } else if (format == FORMAT_RGB888 || format == FORMAT_BGR888) {
-        size_t copySize = std::min(pixels * 3, srcSize);
-        for (size_t i = 0, j = 0; j + 2 < copySize; i += 4, j += 3) {
-            if (format == FORMAT_RGB888) {
-                rgba[i + 0] = data[j + 0];
-                rgba[i + 1] = data[j + 1];
-                rgba[i + 2] = data[j + 2];
-            } else {
-                rgba[i + 0] = data[j + 2];
-                rgba[i + 1] = data[j + 1];
-                rgba[i + 2] = data[j + 0];
-            }
-            rgba[i + 3] = 255;
-        }
+        auto ch = [&](int c) -> uint8_t {
+            return (c >= 0 && c < bpp) ? data[idx + c] : 0;
+        };
+        rgba[dstOff + 0] = ch(iR);
+        rgba[dstOff + 1] = ch(iG);
+        rgba[dstOff + 2] = ch(iB);
+        rgba[dstOff + 3] = (iA >= 0 && iA < bpp) ? data[idx + iA] : 255;
     }
 }
 
@@ -543,34 +575,13 @@ void VtfDecoder::decodeDXT5(const uint8_t* data, size_t rawSize, int width, int 
 }
 
 int VtfDecoder::computeImageDataSize(int w, int h, int format) {
-    if (format == FORMAT_DXT1 || format == FORMAT_DXT1_ONEBITALPHA || format == FORMAT_DXT3 || format == FORMAT_DXT5) {
+    if (w <= 0 || h <= 0) return 0;
+    if (isBlockCompressed(format)) {
         int bw = (w + 3) / 4;
         int bh = (h + 3) / 4;
-        int blockSize = (format == FORMAT_DXT1 || format == FORMAT_DXT1_ONEBITALPHA) ? 8 : 16;
-        return bw * bh * blockSize;
-    } else if (format == FORMAT_RGBA8888 || format == FORMAT_ABGR8888 || format == FORMAT_BGRX8888) {
-        return w * h * 4;
-    } else if (format == FORMAT_BGRA4444 || format == FORMAT_BGRA5551 || format == FORMAT_BGR565 || format == FORMAT_RGB565) {
-        return w * h * 2;
-    } else if (format == FORMAT_RGB888 || format == FORMAT_BGR888) {
-        return w * h * 3;
-    } else if (format == FORMAT_I8 || format == FORMAT_A8 || format == FORMAT_P8) {
-        return w * h;
-    } else if (format == FORMAT_IA88) {
-        return w * h * 2;
-    } else if (format == FORMAT_RGBA16F || format == FORMAT_RGBA16161616F) {
-        return w * h * 8;
-    } else if (format == FORMAT_RGB32F) {
-        return w * h * 12;
-    } else if (format == FORMAT_RG1616F) {
-        return w * h * 4;
-    } else if (format == FORMAT_RG32F) {
-        return w * h * 8;
-    } else if (format == FORMAT_RGB161616F) {
-        return w * h * 6;
-    } else {
-        return w * h * 4;
+        return bw * bh * getBlockSize(format);
     }
+    return w * h * getBytesPerPixel(format);
 }
 
 void VtfDecoder::decodeI8(const uint8_t* data, size_t srcSize, int width, int height,
@@ -638,18 +649,20 @@ void VtfDecoder::decodeA8(const uint8_t* data, size_t srcSize, int width, int he
 
 void VtfDecoder::decodeRGB565(const uint8_t* data, size_t srcSize, int width, int height,
                                std::vector<uint8_t>& rgba) {
+    // IMAGE_FORMAT_RGB565: name read LSB-first -> R@0-4, G@5-10, B@11-15
+    // (VTFLib VTFImageConvertInfo: iR=0, iG=1, iB=2).
     int srcOffset = 0;
     for (int y = 0; y < height; y++) {
         for (int x = 0; x < width; x++) {
             int dstOff = (y * width + x) * 4;
             if (static_cast<size_t>(srcOffset + 1) < srcSize) {
                 uint16_t c = readU16(data, srcOffset);
-                uint8_t r5 = (c >> 11) & 0x1F;
-                uint8_t g6 = (c >> 5) & 0x3F;
-                uint8_t b5 = c & 0x1F;
-                rgba[dstOff + 0] = static_cast<uint8_t>((r5 * 255) / 31);
-                rgba[dstOff + 1] = static_cast<uint8_t>((g6 * 255) / 63);
-                rgba[dstOff + 2] = static_cast<uint8_t>((b5 * 255) / 31);
+                uint16_t r5 = c & 0x1F;
+                uint16_t g6 = (c >> 5) & 0x3F;
+                uint16_t b5 = (c >> 11) & 0x1F;
+                rgba[dstOff + 0] = static_cast<uint8_t>((r5 << 3) | (r5 >> 2));
+                rgba[dstOff + 1] = static_cast<uint8_t>((g6 << 2) | (g6 >> 4));
+                rgba[dstOff + 2] = static_cast<uint8_t>((b5 << 3) | (b5 >> 2));
                 rgba[dstOff + 3] = 255;
                 srcOffset += 2;
             } else {
@@ -664,18 +677,21 @@ void VtfDecoder::decodeRGB565(const uint8_t* data, size_t srcSize, int width, in
 
 void VtfDecoder::decodeBGR565(const uint8_t* data, size_t srcSize, int width, int height,
                                std::vector<uint8_t>& rgba) {
+    // IMAGE_FORMAT_BGR565: B@0-4, G@5-10, R@11-15 - identical storage to
+    // D3DFMT_R5G6B5 (engine ImageFormatToD3DFormat maps the two directly),
+    // i.e. R in the high bits like ordinary RGB565.
     int srcOffset = 0;
     for (int y = 0; y < height; y++) {
         for (int x = 0; x < width; x++) {
             int dstOff = (y * width + x) * 4;
             if (static_cast<size_t>(srcOffset + 1) < srcSize) {
                 uint16_t c = readU16(data, srcOffset);
-                uint8_t b5 = (c >> 11) & 0x1F;
-                uint8_t g6 = (c >> 5) & 0x3F;
-                uint8_t r5 = c & 0x1F;
-                rgba[dstOff + 0] = static_cast<uint8_t>((r5 * 255) / 31);
-                rgba[dstOff + 1] = static_cast<uint8_t>((g6 * 255) / 63);
-                rgba[dstOff + 2] = static_cast<uint8_t>((b5 * 255) / 31);
+                uint16_t r5 = (c >> 11) & 0x1F;
+                uint16_t g6 = (c >> 5) & 0x3F;
+                uint16_t b5 = c & 0x1F;
+                rgba[dstOff + 0] = static_cast<uint8_t>((r5 << 3) | (r5 >> 2));
+                rgba[dstOff + 1] = static_cast<uint8_t>((g6 << 2) | (g6 >> 4));
+                rgba[dstOff + 2] = static_cast<uint8_t>((b5 << 3) | (b5 >> 2));
                 rgba[dstOff + 3] = 255;
                 srcOffset += 2;
             } else {
@@ -689,21 +705,24 @@ void VtfDecoder::decodeBGR565(const uint8_t* data, size_t srcSize, int width, in
 }
 
 void VtfDecoder::decodeBGRA5551(const uint8_t* data, size_t srcSize, int width, int height,
-                                 std::vector<uint8_t>& rgba) {
+                                 std::vector<uint8_t>& rgba, bool ignoreAlpha) {
+    // IMAGE_FORMAT_BGRA5551 = D3DFMT_A1R5G5B5: B@0-4, G@5-9, R@10-14, A@15
+    // (imageformat.h BGRA5551_t {b,g,r,a} + engine D3D mapping).
+    // BGRX5551 = D3DFMT_X1R5G5B5 is identical with the top bit ignored.
     int srcOffset = 0;
     for (int y = 0; y < height; y++) {
         for (int x = 0; x < width; x++) {
             int dstOff = (y * width + x) * 4;
             if (static_cast<size_t>(srcOffset + 1) < srcSize) {
                 uint16_t c = readU16(data, srcOffset);
-                uint8_t b5 = (c >> 11) & 0x1F;
-                uint8_t g5 = (c >> 6) & 0x1F;
-                uint8_t r5 = (c >> 1) & 0x1F;
-                uint8_t a1 = c & 0x01;
-                rgba[dstOff + 0] = static_cast<uint8_t>((r5 * 255) / 31);
-                rgba[dstOff + 1] = static_cast<uint8_t>((g5 * 255) / 31);
-                rgba[dstOff + 2] = static_cast<uint8_t>((b5 * 255) / 31);
-                rgba[dstOff + 3] = a1 ? 255 : 0;
+                uint16_t b5 = c & 0x1F;
+                uint16_t g5 = (c >> 5) & 0x1F;
+                uint16_t r5 = (c >> 10) & 0x1F;
+                uint8_t a1 = (c >> 15) & 0x01;
+                rgba[dstOff + 0] = static_cast<uint8_t>((r5 << 3) | (r5 >> 2));
+                rgba[dstOff + 1] = static_cast<uint8_t>((g5 << 3) | (g5 >> 2));
+                rgba[dstOff + 2] = static_cast<uint8_t>((b5 << 3) | (b5 >> 2));
+                rgba[dstOff + 3] = ignoreAlpha ? 255 : (a1 ? 255 : 0);
                 srcOffset += 2;
             } else {
                 rgba[dstOff + 0] = 0;
@@ -717,16 +736,18 @@ void VtfDecoder::decodeBGRA5551(const uint8_t* data, size_t srcSize, int width, 
 
 void VtfDecoder::decodeBGRA4444(const uint8_t* data, size_t srcSize, int width, int height,
                                  std::vector<uint8_t>& rgba) {
+    // IMAGE_FORMAT_BGRA4444 = D3DFMT_A4R4G4B4: B@0-3, G@4-7, R@8-11,
+    // A@12-15 (imageformat.h BGRA4444_t {b,g,r,a} + engine D3D mapping).
     int srcOffset = 0;
     for (int y = 0; y < height; y++) {
         for (int x = 0; x < width; x++) {
             int dstOff = (y * width + x) * 4;
             if (static_cast<size_t>(srcOffset + 1) < srcSize) {
                 uint16_t c = readU16(data, srcOffset);
-                uint8_t a4 = (c >> 12) & 0xF;
-                uint8_t b4 = (c >> 8) & 0xF;
+                uint8_t b4 = c & 0xF;
                 uint8_t g4 = (c >> 4) & 0xF;
-                uint8_t r4 = c & 0xF;
+                uint8_t r4 = (c >> 8) & 0xF;
+                uint8_t a4 = (c >> 12) & 0xF;
                 rgba[dstOff + 0] = static_cast<uint8_t>(r4 * 17);
                 rgba[dstOff + 1] = static_cast<uint8_t>(g4 * 17);
                 rgba[dstOff + 2] = static_cast<uint8_t>(b4 * 17);
@@ -871,7 +892,33 @@ void VtfDecoder::decodeRGB32F(const uint8_t* data, size_t srcSize, int width, in
     }
 }
 
-void VtfDecoder::decodeRGBA16161616F(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba) {
+void VtfDecoder::decodeRGBA16161616(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba) {
+    // IMAGE_FORMAT_RGBA16161616: four little-endian uint16 channels,
+    // scaled down to 8 bits per channel.
+    if (srcSize < static_cast<size_t>(width) * height * 8) return;
+
+    for (int i = 0; i < width * height; i++) {
+        int idx = i * 8;
+        if (idx + 7 >= srcSize) {
+            rgba[i * 4 + 0] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = 0;
+            rgba[i * 4 + 3] = 255;
+            continue;
+        }
+
+        uint16_t r16 = (data[idx] & 0xFF) | ((data[idx + 1] & 0xFF) << 8);
+        uint16_t g16 = (data[idx + 2] & 0xFF) | ((data[idx + 3] & 0xFF) << 8);
+        uint16_t b16 = (data[idx + 4] & 0xFF) | ((data[idx + 5] & 0xFF) << 8);
+        uint16_t a16 = (data[idx + 6] & 0xFF) | ((data[idx + 7] & 0xFF) << 8);
+
+        rgba[i * 4 + 0] = static_cast<uint8_t>(r16 >> 8);
+        rgba[i * 4 + 1] = static_cast<uint8_t>(g16 >> 8);
+        rgba[i * 4 + 2] = static_cast<uint8_t>(b16 >> 8);
+        rgba[i * 4 + 3] = static_cast<uint8_t>(a16 >> 8);
+    }
+}
+
+void VtfDecoder::decodeRGBA32323232F(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba) {
+    // IMAGE_FORMAT_RGBA32323232F: four little-endian float32 channels.
     if (srcSize < static_cast<size_t>(width) * height * 16) return;
 
     for (int i = 0; i < width * height; i++) {
@@ -897,81 +944,6 @@ void VtfDecoder::decodeRGBA16161616F(const uint8_t* data, size_t srcSize, int wi
         rgba[i * 4 + 1] = floatToUint8(g);
         rgba[i * 4 + 2] = floatToUint8(b);
         rgba[i * 4 + 3] = floatToUint8(a);
-    }
-}
-
-void VtfDecoder::decodeRG1616F(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba) {
-    if (srcSize < static_cast<size_t>(width) * height * 4) return;
-
-    for (int i = 0; i < width * height; i++) {
-        int idx = i * 4;
-        if (idx + 3 >= srcSize) {
-            rgba[i * 4 + 0] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = 0;
-            rgba[i * 4 + 3] = 255;
-            continue;
-        }
-
-        uint16_t rHalf = (data[idx] & 0xFF) | ((data[idx + 1] & 0xFF) << 8);
-        uint16_t gHalf = (data[idx + 2] & 0xFF) | ((data[idx + 3] & 0xFF) << 8);
-
-        float r = halfToFloat(rHalf);
-        float g = halfToFloat(gHalf);
-
-        rgba[i * 4 + 0] = floatToUint8(r);
-        rgba[i * 4 + 1] = floatToUint8(g);
-        rgba[i * 4 + 2] = floatToUint8(r);
-        rgba[i * 4 + 3] = 255;
-    }
-}
-
-void VtfDecoder::decodeRG32F(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba) {
-    if (srcSize < static_cast<size_t>(width) * height * 8) return;
-
-    for (int i = 0; i < width * height; i++) {
-        int idx = i * 8;
-        if (idx + 7 >= srcSize) {
-            rgba[i * 4 + 0] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = 0;
-            rgba[i * 4 + 3] = 255;
-            continue;
-        }
-
-        uint32_t rBits, gBits;
-        memcpy(&rBits, data + idx, 4);
-        memcpy(&gBits, data + idx + 4, 4);
-        float r, g;
-        memcpy(&r, &rBits, sizeof(float));
-        memcpy(&g, &gBits, sizeof(float));
-
-        rgba[i * 4 + 0] = floatToUint8(r);
-        rgba[i * 4 + 1] = floatToUint8(g);
-        rgba[i * 4 + 2] = floatToUint8(r);
-        rgba[i * 4 + 3] = 255;
-    }
-}
-
-void VtfDecoder::decodeRGB161616F(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba) {
-    if (srcSize < static_cast<size_t>(width) * height * 6) return;
-
-    for (int i = 0; i < width * height; i++) {
-        int idx = i * 6;
-        if (idx + 5 >= srcSize) {
-            rgba[i * 4 + 0] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = 0;
-            rgba[i * 4 + 3] = 255;
-            continue;
-        }
-
-        uint16_t rHalf = (data[idx] & 0xFF) | ((data[idx + 1] & 0xFF) << 8);
-        uint16_t gHalf = (data[idx + 2] & 0xFF) | ((data[idx + 3] & 0xFF) << 8);
-        uint16_t bHalf = (data[idx + 4] & 0xFF) | ((data[idx + 5] & 0xFF) << 8);
-
-        float r = halfToFloat(rHalf);
-        float g = halfToFloat(gHalf);
-        float b = halfToFloat(bHalf);
-
-        rgba[i * 4 + 0] = floatToUint8(r);
-        rgba[i * 4 + 1] = floatToUint8(g);
-        rgba[i * 4 + 2] = floatToUint8(b);
-        rgba[i * 4 + 3] = 255;
     }
 }
 
@@ -1166,16 +1138,19 @@ void VtfDecoder::decodeBC7(const uint8_t* data, size_t rawSize, int width, int h
 
 bool VtfDecoder::isBlockCompressed(int format) {
     return format == FORMAT_DXT1 || format == FORMAT_DXT3 || format == FORMAT_DXT5
-        || format == FORMAT_DXT1_ONEBITALPHA || format == FORMAT_BC6H || format == FORMAT_BC7;
+        || format == FORMAT_DXT1_ONEBITALPHA || format == FORMAT_ATI1N || format == FORMAT_ATI2N
+        || format == FORMAT_BC6H || format == FORMAT_BC7;
 }
 
 int VtfDecoder::getBlockSize(int format) {
     switch (format) {
         case FORMAT_DXT1:
         case FORMAT_DXT1_ONEBITALPHA:
+        case FORMAT_ATI1N:
             return 8;
         case FORMAT_DXT3:
         case FORMAT_DXT5:
+        case FORMAT_ATI2N:
         case FORMAT_BC6H:
         case FORMAT_BC7:
             return 16;
@@ -1188,33 +1163,32 @@ int VtfDecoder::getBytesPerPixel(int format) {
     switch (format) {
         case FORMAT_RGB888:
         case FORMAT_BGR888:
+        case FORMAT_RGB888_BLUESCREEN:
+        case FORMAT_BGR888_BLUESCREEN:
             return 3;
-        case FORMAT_RGBA8888:
-        case FORMAT_ABGR8888:
-        case FORMAT_BGRX8888:
-        case FORMAT_RGBA16161616F:
-        case FORMAT_RGBA16F:
-        case FORMAT_RGB32F:
-            return 4;
-        case FORMAT_BGRA4444:
-            return 2;
         case FORMAT_RGB565:
         case FORMAT_BGR565:
+        case FORMAT_BGRX5551:
+        case FORMAT_BGRA4444:
         case FORMAT_BGRA5551:
+        case FORMAT_UV88:
+        case FORMAT_IA88:
             return 2;
         case FORMAT_I8:
         case FORMAT_A8:
         case FORMAT_P8:
             return 1;
-        case FORMAT_IA88:
-            return 2;
-        case FORMAT_RG1616F:
-            return 4;
-        case FORMAT_RG32F:
+        case FORMAT_RGBA16161616F:
+        case FORMAT_RGBA16161616:
             return 8;
-        case FORMAT_RGB161616F:
-            return 6;
+        case FORMAT_RGB323232F:
+            return 12;
+        case FORMAT_RGBA32323232F:
+            return 16;
         default:
+            // RGBA8888/ABGR8888/ARGB8888/BGRA8888/BGRX8888/UVWQ8888/
+            // UVLX8888/R32F and anything unknown -> 4. Block formats never
+            // reach here: computeImageDataSize checks isBlockCompressed first.
             return 4;
     }
 }

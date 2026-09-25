@@ -48,17 +48,15 @@ private:
     static void decodeA8(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba);
     static void decodeRGB565(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba);
     static void decodeBGR565(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba);
-    static void decodeBGRA5551(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba);
+    static void decodeBGRA5551(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba, bool ignoreAlpha);
     static void decodeBGRA4444(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba);
     static void decodeP8(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba, std::vector<uint8_t>& palette);
 
     // Floating point decoders
     static void decodeRGBA16F(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba);
     static void decodeRGB32F(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba);
-    static void decodeRGBA16161616F(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba);
-    static void decodeRG1616F(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba);
-    static void decodeRG32F(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba);
-    static void decodeRGB161616F(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba);
+    static void decodeRGBA16161616(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba);
+    static void decodeRGBA32323232F(const uint8_t* data, size_t srcSize, int width, int height, std::vector<uint8_t>& rgba);
 
     // Half-float conversion
     static float halfToFloat(uint16_t half);

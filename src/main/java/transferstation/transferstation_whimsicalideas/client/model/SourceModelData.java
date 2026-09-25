@@ -4,6 +4,7 @@ import net.minecraft.resources.ResourceLocation;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 public class SourceModelData {
 
@@ -262,6 +263,18 @@ public class SourceModelData {
     // models stay at their rest pose (identity) instead of scattering vertices.
     public final List<float[]> invBindMatrices = new ArrayList<>();
     public final List<BodyPartInfo> bodyParts = new ArrayList<>();
+    // Selected sub-model ordinal per bodygroup (GMod SetBodygroup). Index aligned
+    // with bodyParts; -1 / empty means "use the first non-empty model" (default).
+    // When non-default, the renderer must rebuild meshes before displaying.
+    public final List<Integer> bodyGroupChoices = new ArrayList<>();
+    // Retained parsed intermediate data so a bodyGroupChoices change can rebuild the
+    // mesh lists in place (applyBodyGroupChoices) without re-reading/parsing disk.
+    // Populated by ModelLoadManager.buildSourceModelData. These references share the
+    // same objects used during the original load; they are null for BBModel/SMD models.
+    public MdlDataTypes.ParsedModel retainedMdl;
+    public VvdParser.ParsedVvd retainedVvd;
+    public VtxParser.ParsedVtx retainedVtx;
+    public Map<Integer, MeshTextureInfo> retainedMeshTextureMap;
     public int numSkinRef = 0;
     public int numSkinFamilies = 0;
     public final List<Integer> skinTable = new ArrayList<>();
