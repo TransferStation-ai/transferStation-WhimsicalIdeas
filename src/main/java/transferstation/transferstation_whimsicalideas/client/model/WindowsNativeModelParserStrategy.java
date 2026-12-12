@@ -122,6 +122,7 @@ public class WindowsNativeModelParserStrategy implements ModelParserStrategy {
             Path mdlFile = findFirstFile(packageDir);
             if (mdlFile == null) return 0;
             String modelName = packageDir.getFileName().toString();
+            MemoryProbe.ensureStarted();
             return GmodNativeBridge.nativeLoadModel(
                 packageDir.getParent().toAbsolutePath().toString(),
                 modelName
@@ -134,6 +135,7 @@ public class WindowsNativeModelParserStrategy implements ModelParserStrategy {
 
     private SourceModelData loadModelViaNativeBridge(Path packageDir) throws IOException {
         String modelName = packageDir.getFileName().toString();
+        MemoryProbe.ensureStarted();
         long handle = GmodNativeBridge.nativeLoadModel(
             packageDir.getParent().toAbsolutePath().toString(),
             modelName

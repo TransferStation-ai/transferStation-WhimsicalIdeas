@@ -9,6 +9,14 @@ namespace vtf {
 
 constexpr int VTF_SIGNATURE = 0x00465456;
 
+// IMAGE_FORMAT_* values glCompressedTexImage2D can take directly (S3TC).
+constexpr int FORMAT_DXT1 = 13;
+constexpr int FORMAT_DXT3 = 14;
+constexpr int FORMAT_DXT5 = 15;
+inline bool isS3tcFormat(int format) {
+    return format == FORMAT_DXT1 || format == FORMAT_DXT3 || format == FORMAT_DXT5;
+}
+
 class VtfDecoder {
 public:
     struct DecodedTexture {
@@ -18,6 +26,26 @@ public:
         std::vector<uint8_t> rgbaData;
         std::vector<uint8_t> paletteData; // For P8 format
     };
+
+    // Zero-copy locate of a VTF mip chain (Phase-B compressed direct upload).
+    // Header/resource-table parsing is the exact code path decode() uses, but
+    // pixels are never decoded: mips[i] indexes into the caller's buffer.
+    struct MipLevel {
+        int width = 0;
+        int height = 0;
+        size_t offset = 0; // absolute byte offset of frame 0 within the buffer
+        size_t size = 0;   // per-frame byte size at this level
+    };
+    struct CompressedView {
+        int width = 0;
+        int height = 0;
+        int format = 0;     // IMAGE_FORMAT_* (13=DXT1, 14=DXT3, 15=DXT5, ...)
+        int mipCount = 0;
+        int frames = 1;
+        bool mip0Zlib = false; // decode()'s 0x78 heuristic hit -> must fall back to decode()
+        std::vector<MipLevel> mips; // mips[0] = full resolution
+    };
+    static CompressedView extractCompressed(const uint8_t* data, size_t size);
 
     static DecodedTexture decode(const std::vector<uint8_t>& data);
     static DecodedTexture decodeFile(const std::string& path);

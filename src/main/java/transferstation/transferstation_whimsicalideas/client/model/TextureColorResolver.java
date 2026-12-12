@@ -20,10 +20,13 @@ public class TextureColorResolver {
 
     private static final Logger LOGGER = LogUtils.getLogger();
 
-    /** 最大纹理尺寸限制，防止 OOM */
-    private static final int MAX_TEXTURE_DIMENSION = 4096;
-    /** 最大纹理像素总数 (4096x4096 = 16,777,216) */
-    private static final long MAX_TEXTURE_PIXELS = 16_777_216L;
+    /** MC 侧（DynamicTexture）贴图尺寸上限（C2）：原生/GL 路径不受影响，仍为 4096 压缩直传 */
+    private static final int MAX_TEXTURE_DIMENSION = 2048;
+    /** 最大纹理像素总数 (2048x2048 = 4,194,304) */
+    private static final long MAX_TEXTURE_PIXELS = 4_194_304L;
+    /** cachedNativeImage 全分辨率副本上限（C1）：大图不再缓存副本，
+     *  资源重载后按 entry.sourcePath 按需重建（见 reRegisterOnRenderThread） */
+    private static final long CACHE_COPY_MAX_PIXELS = 512L * 512L;
 
     /** 纹理上传信号量，限制并发上传数量防止 GPU 内存溢出 */
     private static final Semaphore textureUploadSemaphore = new Semaphore(4, true);
@@ -65,6 +68,9 @@ public class TextureColorResolver {
         private volatile DynamicTexture dynamicTexture;
         /** 此条目的纹理最后被注册时所在世代。与 TextureColorResolver.textureGeneration 比较*/
         private volatile long lastRegisteredGeneration = -1;
+        /** 源文件绝对路径（VTF/PNG/JPG）：cachedNativeImage 取消大图副本后，
+         *  资源重载 / 首次按需注册时从这里重新解码（C1/C2） */
+        private volatile String sourcePath;
 
         public TextureEntry(String path) {
             this.state = ColorUtils.TextureParseState.UNPARSED;
@@ -104,6 +110,9 @@ public class TextureColorResolver {
 
         public DynamicTexture getDynamicTexture() { return dynamicTexture; }
         public void setDynamicTexture(DynamicTexture tex) { this.dynamicTexture = tex; }
+
+        public String getSourcePath() { return sourcePath; }
+        public void setSourcePath(String path) { this.sourcePath = path; }
     }
 
     public TextureEntry register(String texturePath) {
@@ -353,18 +362,31 @@ public class TextureColorResolver {
     /**
      * 确保纹理已注册到 TextureManager     * 使用世代计数器比较：如果该条目已在当前世代注册过，则跳过     * 这样每帧仅做一long 比较，极大减少无意义DynamicTexture 重建
      */
+    private final java.util.Set<String> ensureBailLogged =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    private void logEnsureBailOnce(ResourceLocation loc, String reason) {
+        if (ensureBailLogged.add(loc.toString())) {
+            LOGGER.warn("[TextureColorResolver] ensureTextureRegistered BAIL: {} -> {}", loc, reason);
+        }
+    }
+
     public void ensureTextureRegistered(ResourceLocation loc) {
         if (loc == null) return;
         String path = loc.getPath();
         if (!path.startsWith("textures/generated/")) return;
         String regKey = path.substring("textures/generated/".length());
         TextureEntry entry = entries.get(regKey);
-        if (entry == null) return;
+        if (entry == null) {
+            logEnsureBailOnce(loc, "entry=null (loc not in entries map)");
+            return;
+        }
         long currentGen = textureGeneration;
         if (entry.getLastRegisteredGeneration() == currentGen) return;
         // Only re-register entries that actually have a usable texture.
         if (entry.getState() != ColorUtils.TextureParseState.COMPLETE
                 && entry.getState() != ColorUtils.TextureParseState.PARTIAL) {
+            logEnsureBailOnce(loc, "state=" + entry.getState());
             return;
         }
         // Do NOT read the cached NativeImage here and pass it across the thread
@@ -401,10 +423,29 @@ public class TextureColorResolver {
         try {
             TextureEntry entry = entries.get(regKey);
             if (entry == null) return;
+            NativeImage copy;
             NativeImage cached = entry.getCachedNativeImage();
-            if (cached == null) return;
-            NativeImage copy = safeNativeImageCopy(cached);
-            if (copy == null) return;
+            if (cached != null) {
+                copy = safeNativeImageCopy(cached);
+                if (copy == null) return;
+            } else if (entry.getSourcePath() != null) {
+                // C1/C2：大图没有缓存副本，按源文件按需重建（≤2048）。
+                // 解码失败时标记 FAILED，使 ensureTextureRegistered 的状态
+                // 检查直接跳过 —— 不做每帧/指数重试（C3）。
+                copy = imageFromSource(entry.getSourcePath());
+                if (copy == null) {
+                    markFailed(regKey, "on-demand decode failed: " + entry.getSourcePath());
+                    return;
+                }
+            } else {
+                // 没有可重建的像素源（典型：BB 大图只在加载期 applyNativeImage 急切
+                // 注册、无 ≤512² 缓存副本、无 sourcePath）。盖世代戳避免 ensure
+                // 每帧重复进入；该条目此后也不应再期待重建（DynamicTexture 已注册）。
+                entry.setLastRegisteredGeneration(textureGeneration);
+                LOGGER.warn("[TextureColorResolver] re-register SKIP (no pixel source): {} state={}",
+                        loc, entry.getState());
+                return;
+            }
             Minecraft mc = Minecraft.getInstance();
             DynamicTexture dynamicTex = entry.getDynamicTexture();
             // If the existing instance was closed by a resource reload, create a fresh one.
@@ -422,41 +463,28 @@ public class TextureColorResolver {
             // stamping earlier (before the deferred register ran) let a render sample a
             // still-unregistered/closed texture and crash or show black.
             entry.setLastRegisteredGeneration(textureGeneration);
-            LOGGER.debug("[TextureColorResolver] Re-registered texture: {}", loc);
+            LOGGER.info("[TextureColorResolver] Re-registered texture: {} (cached={}, sourcePath={})",
+                    loc, entry.getCachedNativeImage() != null, entry.getSourcePath() != null);
         } catch (Exception e) {
+            // C3：渲染期分配失败（Java 堆压力前兆）→ 标记 FAILED，
+            // ensureTextureRegistered 之后直接跳过，不再每帧重试。
+            if (e.getMessage() != null && e.getMessage().contains("not allocated")) {
+                markFailed(regKey, "render-time alloc failed: " + e.getMessage());
+            }
             LOGGER.warn("[TextureColorResolver] Failed to re-register texture {}: {}", loc, e.getMessage());
         }
     }
 
     /**
-     * 重新注册所有已生成的纹理到 TextureManager     * 先递增世代计数器（使所有现有条目标记为过期），
-     * 再用缓存NativeImage 副本重建 DynamicTexture     * 每次成功注册后更新条目的世代，使 ensureTextureRegistered 跳过     */
+     * 资源重载后标记所有纹理为过期（仅递增世代计数器）。
+     * C2 按需重建：DynamicTexture 不在这里批量重建，而由
+     * ensureTextureRegistered()（Java 渲染路径真正采样时）按 sourcePath
+     * 逐个重建；原生 GL 路径不使用 MC 纹理，无需预热 —— 避免重载后
+     * 一次性重建全部纹理造成的提交内存尖峰。
+     */
     public void reRegisterAllTextures() {
         long newGen = ++textureGeneration;
-        int reRegistered = 0;
-        int skipped = 0;
-        for (Map.Entry<String, TextureEntry> entry : entries.entrySet()) {
-            TextureEntry texEntry = entry.getValue();
-            if (texEntry.getState() != ColorUtils.TextureParseState.COMPLETE && texEntry.getState() != ColorUtils.TextureParseState.PARTIAL) {
-                texEntry.setLastRegisteredGeneration(newGen); // skip unparseable this round
-                skipped++;
-                continue;
-            }
-            NativeImage cached = texEntry.getCachedNativeImage();
-            if (cached == null) {
-                skipped++;
-                continue;
-            }
-            ResourceLocation loc = texEntry.getResourceLocation();
-            if (loc == null) {
-                skipped++;
-                continue;
-            }
-            reRegisterTexture(entry.getKey(), loc);
-            texEntry.setLastRegisteredGeneration(newGen);
-            reRegistered++;
-        }
-        LOGGER.info("[TextureColorResolver] Re-registered {} textures after resource reload ({} skipped, generation={})", reRegistered, skipped, newGen);
+        LOGGER.info("[TextureColorResolver] Textures marked stale after resource reload (generation={}); rebuild is lazy on next sample", newGen);
     }
 
     public boolean isRegistered(String key) {
@@ -615,6 +643,11 @@ public class TextureColorResolver {
         return java.util.Collections.unmodifiableMap(entries);
     }
 
+    /** Phase-A probe: number of registered ResourceLocation textures. */
+    public int registeredTextureCount() {
+        return textureRegistry.size();
+    }
+
     private static int extractAverageColor(BufferedImage image) {
         if (image == null) return 0;
         int w = image.getWidth();
@@ -716,8 +749,14 @@ public class TextureColorResolver {
         return copy;
     }
 
-    /** 受并发信号量保护的安全缓存复制，限制并发大块分配防止 OOM */
+    /** 受并发信号量保护的安全缓存复制，限制并发大块分配防止 OOM。
+     *  C1：只允许 ≤512² 的小图保留副本；大图缓存副本是崩溃期
+     *  cachedNativeImage≈436MB 的来源，取消后按 sourcePath 按需重建。 */
     private static NativeImage safeCacheCopy(NativeImage src) {
+        if (src != null
+                && (long) src.getWidth() * src.getHeight() > CACHE_COPY_MAX_PIXELS) {
+            return null;
+        }
         try {
             textureUploadSemaphore.acquire();
             return safeNativeImageCopy(src);
@@ -726,6 +765,33 @@ public class TextureColorResolver {
             return null;
         } finally {
             textureUploadSemaphore.release();
+        }
+    }
+
+    /** C2 按需注册：从源文件解码 ≤MAX_TEXTURE_DIMENSION 的 NativeImage（VTF 取 mip≤上限级别）。
+     *  返回 null 表示源缺失/解码失败（调用方据此标记 FAILED，不重试）。 */
+    private static NativeImage imageFromSource(String sourcePath) {
+        if (sourcePath == null) return null;
+        try {
+            java.nio.file.Path p = java.nio.file.Path.of(sourcePath);
+            if (!java.nio.file.Files.isRegularFile(p)) {
+                LOGGER.warn("[TextureColorResolver] Source file missing: {}", sourcePath);
+                return null;
+            }
+            String lower = sourcePath.toLowerCase(java.util.Locale.ROOT);
+            BufferedImage img;
+            if (lower.endsWith(".vtf")) {
+                img = VtfParser.parse(java.nio.file.Files.readAllBytes(p), MAX_TEXTURE_DIMENSION).image;
+            } else {
+                img = javax.imageio.ImageIO.read(p.toFile());
+            }
+            if (img == null) return null;
+            NativeImage ni = bufferedImageToNativeImage(img); // limitImage 已按 2048 封顶
+            img.flush();
+            return ni;
+        } catch (Exception e) {
+            LOGGER.warn("[TextureColorResolver] On-demand decode failed for {}: {}", sourcePath, e.getMessage());
+            return null;
         }
     }
 

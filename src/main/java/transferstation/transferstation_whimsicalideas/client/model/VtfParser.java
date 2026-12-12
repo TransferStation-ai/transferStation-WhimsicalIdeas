@@ -72,6 +72,17 @@ public class VtfParser {
     }
 
     public static VtfImageData parse(byte[] data) throws IOException {
+        return parse(data, 0);
+    }
+
+    /**
+     * Parse a VTF. When maxDim &gt; 0, decode only the largest mip level whose
+     * dimensions fit within maxDim instead of the full-resolution image. This
+     * keeps load-time color/registration probes at a few KB per texture; the
+     * full-quality pixels are re-read from {@link VtfImageData#sourcePath} on
+     * demand (or uploaded natively from the compressed file directly).
+     */
+    public static VtfImageData parse(byte[] data, int maxDim) throws IOException {
         if (data.length > MAX_FILE_SIZE) {
             throw new IOException("VTF file too large: " + data.length + " bytes");
         }
@@ -138,20 +149,16 @@ public class VtfParser {
                 numResources = 0;
             }
             if (numResources > 0) {
-                int descArraySize = numResources * 8;
-                int descArrayEnd = headerSize + descArraySize;
-                // Each descriptor's last 4 bytes is the absolute offset of its
-                // data block (relative to file start). Skip every data block so
-                // we land exactly at the low-res thumbnail that follows.
-                for (int r = 0; r < numResources; r++) {
-                    int descOff = headerSize + r * 8;
-                    if (descOff + 8 > buf.limit()) break;
-                    int dataOffset = buf.getInt(descOff + 4);
-                    if (dataOffset > descArrayEnd && dataOffset < buf.limit()) {
-                        descArrayEnd = dataOffset;
-                    }
-                }
-                if (descArrayEnd <= buf.limit()) {
+                // headerSize already includes this descriptor array (measured:
+                // headerSize == 80 + numResources*8 on every VTF in the pack),
+                // so the array end is 80 + numResources*8. Only defend against
+                // a headerSize that did not account for it. The previous code
+                // scanned the descriptors starting AT headerSize (past the
+                // array) and then jumped to the largest dataOffset, reading
+                // mid-mip-chain bytes as offsets (e.g. 44791805) and pushing
+                // every pixel read into garbage -> white/garbled textures.
+                int descArrayEnd = 80 + numResources * 8;
+                if (descArrayEnd > buf.position() && descArrayEnd <= buf.limit()) {
                     buf.position(descArrayEnd);
                 }
             }
@@ -159,6 +166,22 @@ public class VtfParser {
 
         boolean isCubemap = (flags & 0x20000000) != 0;
         int faceCount = isCubemap ? 6 : 1;
+
+        // Thumbnail mode: pick the largest mip level that fits maxDim.
+        // Only engages when mip 0 itself exceeds maxDim (small textures stay
+        // at full res — they are cheap and avoid needless precision loss).
+        // P8 keeps the full-res path (palette placement is only exercised there).
+        int targetMip = -1;
+        if (maxDim > 0 && imageFormat != FORMAT_P8 && (width > maxDim || height > maxDim)) {
+            for (int i = 1; i < mipmapCount; i++) {
+                if (Math.max(1, width >> i) <= maxDim && Math.max(1, height >> i) <= maxDim) {
+                    targetMip = i;
+                    break;
+                }
+            }
+        }
+        int decodeWidth = targetMip >= 0 ? Math.max(1, width >> targetMip) : width;
+        int decodeHeight = targetMip >= 0 ? Math.max(1, height >> targetMip) : height;
 
         // VTF stores data mip-major: mipmaps from smallest (mipmapCount-1) to
         // largest (mip 0); within each mipmap level, all frames are stored
@@ -180,7 +203,8 @@ public class VtfParser {
             int mipHeight = Math.max(1, height >> i);
             int mipSize = computeImageDataSize(mipWidth, mipHeight, imageFormat);
             if (mipSize <= 0) break;
-            mipChainBytes += (long) mipSize * frames * faceCount;
+            long levelBytes = (long) mipSize * frames * faceCount;
+            mipChainBytes += levelBytes;
         }
 
         // Skip low-resolution image data (thumbnail) if present
@@ -193,8 +217,21 @@ public class VtfParser {
             }
         }
 
-        // Skip all smaller mipmaps to reach the full-resolution image data.
-        int skipSize = (int) Math.min(mipChainBytes, Math.max(0, buf.limit() - buf.position()));
+        // Bytes of mip levels SMALLER than the level we will decode: for the
+        // full-res path that is every level below mip 0 (== mipChainBytes);
+        // for thumbnail mode it is every level below targetMip.
+        long skipToTargetBytes = 0;
+        for (int i = mipmapCount - 1; i > 0; i--) {
+            if (targetMip >= 0 && i <= targetMip) break;
+            int mipWidth = Math.max(1, width >> i);
+            int mipHeight = Math.max(1, height >> i);
+            int mipSize = computeImageDataSize(mipWidth, mipHeight, imageFormat);
+            if (mipSize <= 0) break;
+            skipToTargetBytes += (long) mipSize * frames * faceCount;
+        }
+
+        // Skip the smaller mipmaps to reach the target image data.
+        int skipSize = (int) Math.min(skipToTargetBytes, Math.max(0, buf.limit() - buf.position()));
         if (skipSize > 0) {
             buf.position(buf.position() + skipSize);
         }
@@ -206,7 +243,7 @@ public class VtfParser {
         result.frameCount = frames;
         result.isCubemap = isCubemap;
 
-        int dataSize = computeImageDataSize(width, height, imageFormat);
+        int dataSize = computeImageDataSize(decodeWidth, decodeHeight, imageFormat);
 
         // For P8 format, read palette first (1024 bytes: 256 * RGBA)
         byte[] p8Palette = null;
@@ -235,12 +272,13 @@ public class VtfParser {
             }
         }
 
-        BufferedImage image = decodeToImage(rawData, width, height, imageFormat, p8Palette);
+        BufferedImage image = decodeToImage(rawData, decodeWidth, decodeHeight, imageFormat, p8Palette);
         java.util.List<BufferedImage> framesList = new java.util.ArrayList<>();
         framesList.add(image);
 
-        // Read cubemap faces (5 more after the first one at mip 0)
-        if (isCubemap) {
+        // Thumbnail mode: frame 0 / face 0 of the target mip is all we need.
+        // Read cubemap faces (5 more after the first one at the target level)
+        if (targetMip < 0 && isCubemap) {
             result.cubemapFaces = new BufferedImage[6];
             result.cubemapFaces[0] = image;
             for (int face = 1; face < 6; face++) {
@@ -253,7 +291,7 @@ public class VtfParser {
                         faceData = decompressed;
                     }
                 }
-                result.cubemapFaces[face] = decodeToImage(faceData, width, height, imageFormat, p8Palette);
+                result.cubemapFaces[face] = decodeToImage(faceData, decodeWidth, decodeHeight, imageFormat, p8Palette);
             }
         }
 
@@ -261,9 +299,9 @@ public class VtfParser {
         // VTF stores data mip-major: for each mipmap level (smallest to
         // largest), all frames are stored contiguously (first to last), and
         // within each frame, all faces. After skipping the smaller mip levels
-        // above, the full-res level contains all frames back-to-back, so
+        // above, the target level contains all frames back-to-back, so
         // frame f's data directly follows frame f-1's.
-        if (frames > 1) {
+        if (targetMip < 0 && frames > 1) {
             for (int f = 1; f < frames; f++) {
                 BufferedImage frame = null;
                 for (int face = 0; face < faceCount; face++) {
@@ -280,7 +318,7 @@ public class VtfParser {
                         }
                     }
                     if (face == 0) {
-                        frame = decodeToImage(frameData, width, height, imageFormat, p8Palette);
+                        frame = decodeToImage(frameData, decodeWidth, decodeHeight, imageFormat, p8Palette);
                     }
                 }
                 if (frame != null) framesList.add(frame);
@@ -1606,6 +1644,8 @@ public class VtfParser {
         public List<BufferedImage> frames;
         public boolean isCubemap;
         public BufferedImage[] cubemapFaces;
+        /** Absolute path of the source file (VTF/PNG/JPG); used for on-demand re-decode. */
+        public String sourcePath;
 
         public BufferedImage getFrame(int index) {
             if (frames != null && index >= 0 && index < frames.size()) {

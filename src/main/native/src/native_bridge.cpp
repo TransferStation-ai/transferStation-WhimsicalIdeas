@@ -3,6 +3,8 @@
 #include <unordered_map>
 #include <memory>
 #include <iostream>
+#include <fstream>
+#include <cstdlib>
 #include <vector>
 #include <mutex>
 
@@ -24,20 +26,79 @@ static int64_t s_skinNextHandle = 1;
 // Protects all caches from concurrent access by multiple Java threads.
 static std::mutex s_cacheMutex;
 
+// Append one chunk to the shared runtime diagnostic report (append mode so
+// upload-time and draw-time sections from different calls land together).
+static void appendRenderReport(const std::string& s) {
+    if (const char* tmp = std::getenv("TEMP")) {
+        std::ofstream f(std::string(tmp) + "\\opencode\\native_tex_report.txt",
+                        std::ios::app);
+        if (f) f << s;
+    }
+}
+
 // Upload CPU-side mesh/texture data to the GPU. MUST run on the render thread,
 // because the OpenGL context is only current there. Called lazily from the
 // render entry points so model loading can happen on worker threads.
 static void uploadModelToGpu(ModelLoader::LoadedModel* model) {
     if (model->gpuReady) return;
 
+    // TEMP\opencode\native_tex_report.txt: per-texture upload outcome + per-mesh
+    // texture binding, written on the render thread at first draw. Runtime-only
+    // evidence for the "face empty" investigation (offline tools prove binding,
+    // but only in-game GL shows whether uploads/pairing actually succeed).
+    std::string report;
+    auto reportLine = [&](const std::string& s) { report += s; report += '\n'; };
+    reportLine("[uploadModelToGpu] model=" + model->name +
+               " meshes=" + std::to_string(model->meshes.size()));
+
     // Create a white fallback texture for meshes without a real texture
     std::vector<uint8_t> whitePixel = {255, 255, 255, 255};
     model->fallbackTexture = GlRenderer::uploadTexture(whitePixel, 1, 1);
+    reportLine("fallbackTexture=" + std::to_string(model->fallbackTexture));
 
     // Upload textures from stored data
+    size_t tdIdx = 0;
     for (auto& td : model->textureData) {
-        if (!td.rgbaData.empty() && td.width > 0 && td.height > 0) {
-            uint32_t glTex = GlRenderer::uploadTexture(td.rgbaData, td.width, td.height);
+        uint32_t glTex = 0;
+        const char* method = "none";
+        if (td.hasCompressed()) {
+            // Phase-B: push the S3TC bytes straight to the driver - no RGBA
+            // expansion, driver keeps the same compressed format it will sample.
+            glTex = GlRenderer::uploadCompressedTexture(td.fileBytes, td.view);
+            if (glTex) {
+                method = "compressed";
+            } else {
+                // No S3TC (or bad data): decode once here, then RGBA upload.
+                // Transcoded entries lost the VTF header in fileBytes, so
+                // re-read the original file via sourcePath when available.
+                try {
+                    std::vector<uint8_t> scratch;
+                    const std::vector<uint8_t>* bytes = &td.fileBytes;
+                    if (!td.sourcePath.empty()) {
+                        scratch = ModelLoader::readFileMapped(td.sourcePath);
+                        bytes = &scratch;
+                    }
+                    auto d = vtf::VtfDecoder::decode(*bytes);
+                    if (!d.rgbaData.empty())
+                        glTex = GlRenderer::uploadTexture(d.rgbaData, d.width, d.height);
+                } catch (const std::exception& e) {
+                    std::cerr << "[GL] compressed fallback decode failed for "
+                              << td.name << ": " << e.what() << std::endl;
+                }
+                method = glTex ? "compressed+rgba-fallback" : "compressed+fallback-FAILED";
+            }
+        } else if (!td.rgbaData.empty() && td.width > 0 && td.height > 0) {
+            glTex = GlRenderer::uploadTexture(td.rgbaData, td.width, td.height);
+            method = "rgba";
+        } else {
+            method = "EMPTY-TD";
+        }
+        reportLine("td[" + std::to_string(tdIdx) + "] name=" + td.name +
+                   " " + std::to_string(td.width) + "x" + std::to_string(td.height) +
+                   " method=" + method +
+                   " glTex=" + (glTex ? std::to_string(glTex) : std::string("**0**")));
+        tdIdx++;
+        if (glTex) {
             // Find matching TextureInfo entry
             for (auto& texInfo : model->textures) {
                 if (texInfo.glTextureId == 0) {
@@ -49,14 +110,30 @@ static void uploadModelToGpu(ModelLoader::LoadedModel* model) {
             }
         }
     }
+    for (size_t i = 0; i < model->textures.size(); i++) {
+        reportLine("texInfo[" + std::to_string(i) + "] glTex=" +
+                   (model->textures[i].glTextureId
+                        ? std::to_string(model->textures[i].glTextureId)
+                        : std::string("**0**")));
+    }
 
-    // Free CPU-side texture RGBA data now that it's uploaded to GPU
+    // Free CPU-side texture data now that it's uploaded to GPU
     for (auto& td : model->textureData) {
         td.rgbaData.clear();
         td.rgbaData.shrink_to_fit();
+        td.fileBytes.clear();
+        td.fileBytes.shrink_to_fit();
+        td.view = vtf::VtfDecoder::CompressedView{};
     }
     model->textureData.clear();
     model->textureData.shrink_to_fit();
+
+    // Drop the decoded-RGBA cache too. Without this it pinned every sheet this
+    // session had decoded for good (1.3 GiB for one 4096x4096-heavy package),
+    // because nothing else ever evicts it. The GPU owns the pixels now; a later
+    // reload just decodes again. Safe under concurrency: the cache is only a
+    // shortcut - loads that are mid-flight keep their own copies.
+    ModelLoader::clearTextureCache();
 
     // Assign texture IDs to meshes, using fallback white texture if none found
     auto assignTextures = [&](std::vector<MeshData>& meshes) {
@@ -95,6 +172,56 @@ static void uploadModelToGpu(ModelLoader::LoadedModel* model) {
     uploadMeshes(model->lodMeshes2);
     uploadMeshes(model->lodMeshes3);
 
+    // Report part 2: bindings + final VAO state (written here so
+    // glVao/indexCount are final; the file write moved from mid-function).
+    {
+        auto reportMeshes = [&](const char* tag, const std::vector<MeshData>& meshes) {
+            for (size_t i = 0; i < meshes.size(); i++) {
+                auto it = model->meshTextureMap.find(static_cast<int>(i));
+                int slot = (it != model->meshTextureMap.end()) ? it->second : -1;
+                uint32_t bound = 0;
+                if (slot >= 0 && slot < static_cast<int>(model->textures.size()))
+                    bound = model->textures[slot].glTextureId;
+                const MeshData& mesh = meshes[i];
+                std::string flags;
+                if (mesh.textureId == 0) flags += " **TEXID0**";
+                if (mesh.textureId == model->fallbackTexture && model->fallbackTexture != 0)
+                    flags += " (white-fallback)";
+                if (bound == 0 && slot >= 0) flags += " **SLOT-GLTEX0**";
+                if (!mesh.glVao || mesh.indexCount <= 0) flags += " **NOT-DRAWABLE**";
+                if (mesh.renderMode == RenderMode::SKIP) flags += " (SKIP)";
+                reportLine(std::string(tag) + "[" + std::to_string(i) + "] srcMesh=" +
+                           std::to_string(mesh.srcMeshIdx) + " slot=" + std::to_string(slot) +
+                           " bound=" + (bound ? std::to_string(bound) : std::string("0")) +
+                           " textureId=" + std::to_string(mesh.textureId) +
+                           " vao=" + std::to_string(mesh.glVao) +
+                           " idx=" + std::to_string(mesh.indexCount) +
+                           " noCull=" + std::to_string(static_cast<int>(mesh.noCull)) +
+                           " rm=" + std::to_string(static_cast<int>(mesh.renderMode)) +
+                           " tintA=" + std::to_string(mesh.colorTint[3]) + flags);
+            }
+        };
+        reportLine("-- LOD0 mesh bindings --");
+        reportMeshes("mesh", model->meshes);
+        reportLine("-- LOD sizes -- lod1=" + std::to_string(model->lodMeshes1.size()) +
+                   " lod2=" + std::to_string(model->lodMeshes2.size()) +
+                   " lod3=" + std::to_string(model->lodMeshes3.size()));
+    }
+
+    // GPU-side alpha readback for every uploaded texture: decisive test of
+    // "compressed upload produced bad alpha on this driver" (per texture, the
+    // buffer is freed before the next call, peak stays at 64 MB).
+    reportLine("-- GPU alpha readback --");
+    for (size_t i = 0; i < model->textures.size(); i++) {
+        if (model->textures[i].glTextureId) {
+            reportLine(GlRenderer::dumpTextureAlphaStats(
+                model->textures[i].glTextureId,
+                ("td" + std::to_string(i)).c_str()));
+        }
+    }
+
+    appendRenderReport(report + "----\n");
+
     model->gpuReady = true;
 }
 
@@ -103,6 +230,12 @@ extern "C" {
 JNIEXPORT jboolean JNICALL
 Java_transferstation_transferstation_1whimsicalideas_client_model_GmodNativeBridge_nativeInitialize(JNIEnv* env, jclass) {
     return GlRenderer::initialize() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL
+Java_transferstation_transferstation_1whimsicalideas_client_model_GmodNativeBridge_nativeGetTextureCacheBytes(
+    JNIEnv* env, jclass) {
+    return static_cast<jlong>(ModelLoader::getTextureCacheBytes());
 }
 
 JNIEXPORT jlong JNICALL
@@ -243,6 +376,26 @@ static void renderMeshList(
     const float* matrix,
     int packedLight)
 {
+    // Sample the GL pipeline state during the first few draw batches: renderMesh
+    // never touches GL_CULL_FACE, so whatever MC left here decides whether
+    // back-wound meshes survive the draw.
+    static int s_stateSamples = 0;
+    if (s_stateSamples < 5) {
+        s_stateSamples++;
+        appendRenderReport("[drawState #" + std::to_string(s_stateSamples) + "] " +
+                           GlRenderer::dumpDrawState());
+    }
+    // Read back the textures BOUND AT DRAW TIME for the overlay/face meshes:
+    // if they differ from the upload-time stats, the GL texture was destroyed
+    // or reused between upload and draw (dangling textureId).
+    static bool s_drawReadback = false;
+    if (!s_drawReadback && meshes.size() > 1) {
+        s_drawReadback = true;
+        appendRenderReport(GlRenderer::dumpTextureAlphaStats(
+            meshes[0].textureId, "drawTime-overlay-mesh0"));
+        appendRenderReport(GlRenderer::dumpTextureAlphaStats(
+            meshes[1].textureId, "drawTime-face-mesh1"));
+    }
     for (const auto& mesh : meshes) {
         if (mesh.renderMode == RenderMode::SKIP) continue;
         if (!mesh.glVao || mesh.indexCount <= 0) continue;

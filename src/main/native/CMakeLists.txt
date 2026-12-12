@@ -31,6 +31,7 @@ set(CORE_SOURCES
     src/vvd_parser.cpp
     src/vtx_parser.cpp
     src/vtf_decoder.cpp
+    src/vtf_encoder.cpp
     src/skinning.cpp
     src/phy_parser.cpp
     src/model_loader.cpp

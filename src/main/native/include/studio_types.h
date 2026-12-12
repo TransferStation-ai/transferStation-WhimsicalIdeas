@@ -256,6 +256,11 @@ struct MeshData {
     bool alphaTest = false;
     bool noCull = false;
     RenderMode renderMode = RenderMode::BASE;
+    // Index of the source MDL mesh this geometry was built from (-1 when there
+    // is no MDL mesh, e.g. the SMD or empty-VTX fallback path). Needed because
+    // buildMeshes drops shadowOnly bodygroup variants, so the position in
+    // result no longer equals the index in ParsedMdl::meshes.
+    int srcMeshIdx = -1;
 };
 
 #pragma pack(pop)

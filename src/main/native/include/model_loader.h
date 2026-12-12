@@ -25,9 +25,23 @@ public:
 
     struct TextureData {
         std::string name;
-        int width;
-        int height;
+        int width = 0;
+        int height = 0;
         std::vector<uint8_t> rgbaData;
+        // Phase-B compressed direct upload: when the source VTF is S3TC and the
+        // mip0 payload is not zlib-wrapped, keep the raw file bytes plus the
+        // locate view instead of 4x-expanding to RGBA here. `view` offsets
+        // index into `fileBytes`; rgbaData stays empty in that case.
+        std::vector<uint8_t> fileBytes;
+        vtf::VtfDecoder::CompressedView view;
+        bool compressed = false;
+        // Only set for transcoded entries (B5, synthetic DXT5 payload): lets the
+        // no-S3TC-driver fallback re-read + decode the ORIGINAL VTF, since
+        // fileBytes no longer carries a VTF header.
+        std::filesystem::path sourcePath;
+        bool hasCompressed() const {
+            return compressed && !fileBytes.empty() && !view.mips.empty();
+        }
     };
 
     struct BodyPartInfo {
@@ -108,6 +122,7 @@ public:
     );
 
     static void clearTextureCache();
+    static size_t getTextureCacheBytes();
 
     // Parallel file loading
     struct FileData {
@@ -130,8 +145,14 @@ public:
     // Static texture cache shared across model loads
     struct CachedTexture {
         std::vector<uint8_t> rgbaData;
-        int width;
-        int height;
+        // Compressed-cache entries own a whole VTF file + locate view instead
+        // of rgbaData (see TextureData).
+        std::vector<uint8_t> fileBytes;
+        vtf::VtfDecoder::CompressedView view;
+        bool compressed = false;
+        std::filesystem::path sourcePath;
+        int width = 0;
+        int height = 0;
     };
     static std::unordered_map<std::string, CachedTexture> s_textureCache;
     static std::mutex s_cacheMutex;

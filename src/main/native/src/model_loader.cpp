@@ -1,4 +1,5 @@
 #include "model_loader.h"
+#include "vtf_encoder.h"
 #include "skinning.h"
 #include <fstream>
 #include <iostream>
@@ -359,18 +360,183 @@ static bool getCachedTexture(const std::string& key, ModelLoader::CachedTexture&
     return false;
 }
 
+// Compressed-cache variant: stores the whole VTF file + locate view so a
+// second consumer gets direct-upload bytes without touching the RGBA path.
+// `sourcePath` is only meaningful for synthetic (transcoded) payloads.
+static void cacheCompressedTexture(const std::string& key, std::vector<uint8_t>&& fileBytes,
+                                   const vtf::VtfDecoder::CompressedView& view,
+                                   const fs::path& sourcePath = {}) {
+    std::lock_guard<std::mutex> lock(ModelLoader::s_cacheMutex);
+    ModelLoader::CachedTexture ct;
+    ct.fileBytes = std::move(fileBytes);
+    ct.view = view;
+    ct.compressed = true;
+    ct.sourcePath = sourcePath;
+    ct.width = view.width;
+    ct.height = view.height;
+    ModelLoader::s_textureCache[key] = std::move(ct);
+}
+
 void ModelLoader::clearTextureCache() {
     std::lock_guard<std::mutex> lock(s_cacheMutex);
     s_textureCache.clear();
 }
 
-// Discover textures with caching (parallel)
+size_t ModelLoader::getTextureCacheBytes() {
+    std::lock_guard<std::mutex> lock(s_cacheMutex);
+    size_t total = 0;
+    for (auto& kv : s_textureCache) total += kv.second.rgbaData.size() + kv.second.fileBytes.size();
+    return total;
+}
+
+// Decode one texture file on demand. Returns true when td.rgbaData holds pixels.
+//
+// This replaces the old eager "decode every VTF under materials/" pass: this
+// package ships 38 VTFs (23 of them 4096x4096 = 64 MiB decoded each, 1.3 GiB
+// total) while the model only ever selects ~14 sheets (728 MiB). Decoding the
+// unused sheets pinned ~1.3 GiB of RGBA for the whole session.
+//
+// Thread safety: the cache is mutex-protected; the decode itself is not, so two
+// concurrent loads of the same sheet may decode it twice (last insert wins).
+// That only wastes work - each caller keeps its own copy - never corrupts data.
+static bool ensureTextureDecoded(ModelLoader::TextureData& td, const fs::path& path) {
+    if (td.compressed || !td.rgbaData.empty()) return true;
+
+    ModelLoader::CachedTexture cached;
+    if (getCachedTexture(td.name, cached)) {
+        td.width = cached.width;
+        td.height = cached.height;
+        if (cached.compressed && !cached.fileBytes.empty()) {
+            td.fileBytes = std::move(cached.fileBytes);
+            td.view = std::move(cached.view);
+            td.sourcePath = cached.sourcePath;
+            td.compressed = true;
+            return true;
+        }
+        // getCachedTexture handed us a private copy, so moving is safe.
+        td.rgbaData = std::move(cached.rgbaData);
+        return true;
+    }
+
+    std::string ext = path.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+
+    if (ext == ".vtf") {
+        try {
+            auto vtfData = ModelLoader::readFileMapped(path);
+
+            // Phase-B direct-upload path: keep the S3TC bytes as-is when the
+            // format is one glCompressedTexImage2D accepts and mip0 is not
+            // zlib-wrapped (decode()'s 0x78 heuristic). view offsets index
+            // into vtfData, which the slot then owns.
+            try {
+                auto cv = vtf::VtfDecoder::extractCompressed(vtfData.data(), vtfData.size());
+                if (!cv.mip0Zlib && vtf::isS3tcFormat(cv.format)) {
+                    td.width = cv.width;
+                    td.height = cv.height;
+                    cacheCompressedTexture(td.name, std::vector<uint8_t>(vtfData), cv);
+                    td.fileBytes = std::move(vtfData);
+                    td.view = std::move(cv);
+                    td.compressed = true;
+                    return true;
+                }
+            } catch (const std::exception&) {
+                // fall through: decode() below rethrows the canonical error
+            }
+
+            // Phase-B5: non-S3TC sheet (RGBA8888/BGR888/...) - decode once,
+            // transcode to a synthetic single-level DXT5 payload, and ride the
+            // compressed path too (4096: 64 MiB RGBA -> 16 MiB blocks). On any
+            // failure the plain RGBA path below still works.
+            std::vector<uint8_t> rgba;
+            int w = 0, h = 0;
+            try {
+                auto decoded = vtf::VtfDecoder::decode(vtfData);
+                w = decoded.width;
+                h = decoded.height;
+                auto dxt = vtf::encodeDXT5(decoded.rgbaData.data(), w, h);
+                if (!dxt.empty()) {
+                    vtf::VtfDecoder::CompressedView cv{};
+                    cv.width = w;
+                    cv.height = h;
+                    cv.format = vtf::FORMAT_DXT5;
+                    cv.mipCount = 1;
+                    cv.frames = 1;
+                    cv.mips.resize(1);
+                    cv.mips[0].width = w;
+                    cv.mips[0].height = h;
+                    cv.mips[0].offset = 0;
+                    cv.mips[0].size = dxt.size();
+                    td.width = w;
+                    td.height = h;
+                    // Original path: lets a no-S3TC driver re-read + decode.
+                    td.sourcePath = path;
+                    cacheCompressedTexture(td.name, std::vector<uint8_t>(dxt), cv, path);
+                    td.fileBytes = std::move(dxt);
+                    td.view = std::move(cv);
+                    td.compressed = true;
+                    return true;
+                }
+                rgba = std::move(decoded.rgbaData);
+            } catch (const std::exception& e) {
+                std::cerr << "[VTF] Failed to load " << path << ": " << e.what() << std::endl;
+            }
+            if (!rgba.empty()) {
+                cacheTexture(td.name, std::vector<uint8_t>(rgba), w, h);
+                td.width = w;
+                td.height = h;
+                td.rgbaData = std::move(rgba);
+                return true;
+            }
+            // decode failed -> sidecar image probe below (same as before)
+        } catch (const std::exception& e) {
+            std::cerr << "[VTF] Failed to read " << path << ": " << e.what() << std::endl;
+        }
+
+        // Same sidecar-image probe the eager loader applied after a VTF error.
+        fs::path parent = path.parent_path();
+        std::string baseName = path.stem().string();
+        const char* fallbackExts[] = {".png", ".jpg", ".jpeg", ".bmp", ".tga"};
+        for (auto& fbExt : fallbackExts) {
+            fs::path fbPath = parent / (baseName + fbExt);
+            if (!fs::exists(fbPath)) continue;
+            std::vector<uint8_t> rgba;
+            int w = 0, h = 0;
+            if (loadCommonImage(fbPath, rgba, w, h) && w > 0 && h > 0) {
+                cacheTexture(td.name, std::vector<uint8_t>(rgba), w, h);
+                td.width = w;
+                td.height = h;
+                td.rgbaData = std::move(rgba);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::vector<uint8_t> rgba;
+    int w = 0, h = 0;
+    if (loadCommonImage(path, rgba, w, h) && w > 0 && h > 0) {
+        cacheTexture(td.name, std::vector<uint8_t>(rgba), w, h);
+        td.width = w;
+        td.height = h;
+        td.rgbaData = std::move(rgba);
+        return true;
+    }
+    return false;
+}
+
+// Enumerate textures (VMT + every image file) WITHOUT decoding pixels.
+// outTextureData entries carry only `name` (the lookup key the mesh/material
+// matching below needs, so fuzzy matching sees exactly the same key set as
+// before); outTexturePaths is the parallel decode source. Pixels are decoded
+// later, only for slots a mesh actually selects - see ensureTextureDecoded().
 static void discoverTextures(
     const fs::path& materialsDir,
     std::unordered_map<std::string, std::string>& materialToTexture,
     std::unordered_map<std::string, VmtInfo>& vmtInfoMap,
     std::string& defaultTexture,
-    std::vector<ModelLoader::TextureData>& outTextureData
+    std::vector<ModelLoader::TextureData>& outTextureData,
+    std::vector<fs::path>& outTexturePaths
 ) {
     if (!fs::exists(materialsDir)) return;
 
@@ -401,107 +567,33 @@ static void discoverTextures(
         }
     }
 
-    // Decode VTF files in parallel using thread pool
-    std::mutex texDataMutex;
-    size_t vtfCount = vtfFiles.size();
-    std::atomic<size_t> vtfIndex{0};
-
-    auto decodeVtfTask = [&]() {
-        while (true) {
-            size_t idx = vtfIndex.fetch_add(1);
-            if (idx >= vtfCount) break;
-            auto& path = vtfFiles[idx];
-
-            fs::path relPath = fs::relative(path, materialsDir);
-            std::string texPath = relPath.generic_string();
-            if (texPath.size() >= 4) texPath = texPath.substr(0, texPath.size() - 4);
-
-            // Check cache first
-            ModelLoader::CachedTexture cached;
-            if (getCachedTexture(texPath, cached)) {
-                std::lock_guard<std::mutex> lock(texDataMutex);
-                ModelLoader::TextureData td;
-                td.name = texPath;
-                td.width = cached.width;
-                td.height = cached.height;
-                td.rgbaData = cached.rgbaData;
-                outTextureData.push_back(std::move(td));
-                return;
-            }
-
-            try {
-                auto vtfData = ModelLoader::readFileMapped(path);
-                auto decoded = vtf::VtfDecoder::decode(vtfData);
-
-                cacheTexture(texPath,
-                    std::vector<uint8_t>(decoded.rgbaData.begin(), decoded.rgbaData.end()),
-                    decoded.width, decoded.height);
-
-                std::lock_guard<std::mutex> lock(texDataMutex);
-                ModelLoader::TextureData td;
-                td.name = texPath;
-                td.width = decoded.width;
-                td.height = decoded.height;
-                td.rgbaData = std::move(decoded.rgbaData);
-                outTextureData.push_back(std::move(td));
-            } catch (const std::exception& e) {
-                std::cerr << "[VTF] Failed to load " << path << ": " << e.what() << std::endl;
-                std::string baseName = path.stem().string();
-                fs::path parent = path.parent_path();
-                std::string fallbackExts[] = {".png", ".jpg", ".jpeg", ".bmp", ".tga"};
-                for (auto& fbExt : fallbackExts) {
-                    fs::path fbPath = parent / (baseName + fbExt);
-                    if (fs::exists(fbPath)) {
-                        std::vector<uint8_t> rgba;
-                        int w = 0, h = 0;
-                        if (loadCommonImage(fbPath, rgba, w, h) && w > 0 && h > 0) {
-                            cacheTexture(texPath, std::vector<uint8_t>(rgba), w, h);
-                            std::lock_guard<std::mutex> lock(texDataMutex);
-                            ModelLoader::TextureData td;
-                            td.name = texPath;
-                            td.width = w;
-                            td.height = h;
-                            td.rgbaData = std::move(rgba);
-                            outTextureData.push_back(std::move(td));
-                            return;
-                        }
-                    }
-                }
-            }
-        }
+    // Name the image files exactly the way the eager decoder did, so every
+    // texNameToIdx key (and therefore all exact/fuzzy matching) is unchanged.
+    auto relKey = [&](const fs::path& p) {
+        fs::path relPath = fs::relative(p, materialsDir);
+        std::string key = relPath.generic_string();
+        size_t dotPos = key.rfind('.');
+        if (dotPos != std::string::npos) key = key.substr(0, dotPos);
+        return key;
     };
 
-    // Launch parallel VTF decoding (capped: 2 threads per model to bound memory
-    // burst while multiple models pre-warm concurrently)
-    size_t numThreads = std::min(vtfCount, static_cast<size_t>(2));
-    std::vector<std::future<void>> vtfFutures;
-    for (size_t t = 0; t < numThreads; t++) {
-        vtfFutures.push_back(std::async(std::launch::async, decodeVtfTask));
+    outTextureData.reserve(vtfFiles.size() + commonImageFiles.size());
+    outTexturePaths.reserve(vtfFiles.size() + commonImageFiles.size());
+    for (auto& path : vtfFiles) {
+        ModelLoader::TextureData td;
+        td.name = relKey(path);
+        td.width = 0;
+        td.height = 0;
+        outTextureData.push_back(std::move(td));
+        outTexturePaths.push_back(path);
     }
-    for (auto& f : vtfFutures) f.get();
-
-    // Common images (sequential, fast)
     for (auto& path : commonImageFiles) {
-        fs::path relPath = fs::relative(path, materialsDir);
-        std::string texPath = relPath.string();
-        std::replace(texPath.begin(), texPath.end(), '\\', '/');
-        size_t dotPos = texPath.rfind('.');
-        if (dotPos != std::string::npos) texPath = texPath.substr(0, dotPos);
-
-        ModelLoader::CachedTexture cached;
-        if (getCachedTexture(texPath, cached)) continue;
-
-        std::vector<uint8_t> rgba;
-        int w = 0, h = 0;
-        if (loadCommonImage(path, rgba, w, h) && w > 0 && h > 0) {
-            cacheTexture(texPath, std::vector<uint8_t>(rgba), w, h);
-            ModelLoader::TextureData td;
-            td.name = texPath;
-            td.width = w;
-            td.height = h;
-            td.rgbaData = std::move(rgba);
-            outTextureData.push_back(std::move(td));
-        }
+        ModelLoader::TextureData td;
+        td.name = relKey(path);
+        td.width = 0;
+        td.height = 0;
+        outTextureData.push_back(std::move(td));
+        outTexturePaths.push_back(path);
     }
 }
 
@@ -874,7 +966,8 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromDirectory(
         std::unordered_map<std::string, VmtInfo> vmtInfoMap;
         std::string defaultTexName;
         std::vector<TextureData> texDataList;
-        discoverTextures(materialsDir, matToTex, vmtInfoMap, defaultTexName, texDataList);
+        std::vector<fs::path> texPaths;
+        discoverTextures(materialsDir, matToTex, vmtInfoMap, defaultTexName, texDataList, texPaths);
 
         std::string cdPrefix;
         if (!parsedMdl.cdTextures.empty()) {
@@ -911,14 +1004,56 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromDirectory(
             texNameToIdx[toLower(texDataList[i].name)] = i;
         }
 
+        // Index model->textureData by the source texDataList slot. Several meshes
+        // routinely share one material (e.g. mat9 is used by 11 meshes); the source
+        // entry must not be std::move'd out, or every mesh after the first sees an
+        // empty rgbaData and falls through to the white 1x1 fallback texture.
+        // Reusing the slot also keeps one RGBA copy per texture instead of one per
+        // mesh (a 4096x4096 sheet would otherwise be duplicated 11 times).
+        std::unordered_map<int, int> texDataSlotToModelIdx;
+        texDataSlotToModelIdx.reserve(texDataList.size());
+
+        // Was the slot's texture already taken into the model (and therefore
+        // moved out of texDataList)? Then it is usable by every later mesh too.
+        auto slotConsumed = [&](int slot) {
+            return texDataSlotToModelIdx.find(slot) != texDataSlotToModelIdx.end();
+        };
+        // Slot usable = pixels are present already, or decode them on demand.
+        // Stands in for the old eager `!texDataList[i].rgbaData.empty()` test:
+        // a decode failure still reports false, so callers fall through to the
+        // next fallback exactly as before.
+        auto slotUsable = [&](int slot) -> bool {
+            if (slot < 0 || slot >= static_cast<int>(texDataList.size())) return false;
+            if (slotConsumed(slot)) return true;
+            return ensureTextureDecoded(texDataList[slot], texPaths[slot]);
+        };
+
+        auto addTexture = [&](int srcSlot) -> int {
+            auto it = texDataSlotToModelIdx.find(srcSlot);
+            if (it != texDataSlotToModelIdx.end()) return it->second;
+            int idx = static_cast<int>(model->textureData.size());
+            // Move, not copy: the load-time slot is done after this (its pixels
+            // now live in the model), so a 64 MiB sheet is never held twice.
+            model->textureData.push_back(std::move(texDataList[srcSlot]));
+            model->textures.push_back({0, 0, 0});
+            texDataSlotToModelIdx.emplace(srcSlot, idx);
+            return idx;
+        };
+
         // Map mesh textures
         int numMeshes = static_cast<int>(model->meshes.size());
         for (int meshIdx = 0; meshIdx < numMeshes; meshIdx++) {
             auto& mesh = model->meshes[meshIdx];
 
             int texIndex = 0;
-            if (meshIdx < static_cast<int>(parsedMdl.meshes.size())) {
-                int materialIdx = parsedMdl.meshes[meshIdx].material;
+            // Pair by the SOURCE MDL mesh index, not by the position in
+            // model->meshes: buildMeshes drops shadowOnly bodygroup variants
+            // (31 emitted vs 42 in the MDL), so the two index spaces desync
+            // after the first skipped mesh and materials get shifted onto the
+            // wrong meshes. srcMeshIdx is -1 on the SMD / fallback path.
+            int srcMeshIdx = mesh.srcMeshIdx >= 0 ? mesh.srcMeshIdx : meshIdx;
+            if (srcMeshIdx < static_cast<int>(parsedMdl.meshes.size())) {
+                int materialIdx = parsedMdl.meshes[srcMeshIdx].material;
                 texIndex = materialIdx;
                 if (!parsedMdl.skinTable.empty() && parsedMdl.header.numskinref > 0) {
                     int wrapped = materialIdx % parsedMdl.header.numskinref;
@@ -951,13 +1086,8 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromDirectory(
                     }
                 }
 
-                if (texIt != texNameToIdx.end() && texIt->second >= 0 &&
-                    texIt->second < static_cast<int>(texDataList.size()) &&
-                    !texDataList[texIt->second].rgbaData.empty()) {
-                    TextureData td = std::move(texDataList[texIt->second]);
-                    int texDataIdx = static_cast<int>(model->textureData.size());
-                    model->textureData.push_back(std::move(td));
-                    model->textures.push_back({0, 0, 0});
+                if (texIt != texNameToIdx.end() && slotUsable(texIt->second)) {
+                    int texDataIdx = addTexture(texIt->second);
                     model->meshTextureMap[meshIdx] = texDataIdx;
                     mesh.textureName = texName;
 
@@ -998,11 +1128,8 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromDirectory(
                     }
                 }
 
-                if (texIt != texNameToIdx.end() && !texDataList[texIt->second].rgbaData.empty()) {
-                    TextureData td = std::move(texDataList[texIt->second]);
-                    int texDataIdx = static_cast<int>(model->textureData.size());
-                    model->textureData.push_back(std::move(td));
-                    model->textures.push_back({0, 0, 0});
+                if (texIt != texNameToIdx.end() && slotUsable(texIt->second)) {
+                    int texDataIdx = addTexture(texIt->second);
                     model->meshTextureMap[meshIdx] = texDataIdx;
                     mesh.textureName = btPath;
                     textureFound = true;
@@ -1015,11 +1142,8 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromDirectory(
                                         : meshIdx % static_cast<int>(orderedTexKeys.size());
                 const std::string& texKey = orderedTexKeys[idx];
                 auto texIt = texNameToIdx.find(toLower(texKey));
-                if (texIt != texNameToIdx.end() && !texDataList[texIt->second].rgbaData.empty()) {
-                    TextureData td = std::move(texDataList[texIt->second]);
-                    int texDataIdx = static_cast<int>(model->textureData.size());
-                    model->textureData.push_back(std::move(td));
-                    model->textures.push_back({0, 0, 0});
+                if (texIt != texNameToIdx.end() && slotUsable(texIt->second)) {
+                    int texDataIdx = addTexture(texIt->second);
                     model->meshTextureMap[meshIdx] = texDataIdx;
                     mesh.textureName = texKey;
                 }
@@ -1149,12 +1273,16 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromSmd(
         std::unordered_map<std::string, VmtInfo> vmtInfoMap;
         std::string defaultTexName;
         std::vector<TextureData> texDataList;
-        discoverTextures(smdMaterialsDir, matToTex, vmtInfoMap, defaultTexName, texDataList);
+        std::vector<fs::path> texPaths;
+        discoverTextures(smdMaterialsDir, matToTex, vmtInfoMap, defaultTexName, texDataList, texPaths);
 
         std::unordered_map<std::string, int> texNameToIdx;
         for (int i = 0; i < static_cast<int>(texDataList.size()); i++) {
             texNameToIdx[toLower(texDataList[i].name)] = i;
         }
+        // Same slot-keyed dedupe the MDL path uses: one RGBA per sheet even when
+        // many SMD materials resolve to it (and no re-decode of a moved-out slot).
+        std::unordered_map<int, int> smdSlotToModelIdx;
 
         for (auto& [material, verts] : meshVerts) {
             if (verts.empty()) continue;
@@ -1173,11 +1301,20 @@ std::unique_ptr<ModelLoader::LoadedModel> ModelLoader::loadFromSmd(
                 }
             }
             if (texIt != texNameToIdx.end()) {
-                TextureData td = texDataList[texIt->second];
-                int texDataIdx = static_cast<int>(model->textureData.size());
-                model->textureData.push_back(std::move(td));
-                model->textures.push_back({0, 0, 0});
-                mesh.textureName = matLower;
+                int slot = texIt->second;
+                bool usable = slot >= 0 && slot < static_cast<int>(texDataList.size()) &&
+                    (smdSlotToModelIdx.find(slot) != smdSlotToModelIdx.end() ||
+                     ensureTextureDecoded(texDataList[slot], texPaths[slot]));
+                if (usable) {
+                    auto got = smdSlotToModelIdx.find(slot);
+                    if (got == smdSlotToModelIdx.end()) {
+                        int modelIdx = static_cast<int>(model->textureData.size());
+                        model->textureData.push_back(std::move(texDataList[slot]));
+                        model->textures.push_back({0, 0, 0});
+                        smdSlotToModelIdx.emplace(slot, modelIdx);
+                    }
+                    mesh.textureName = matLower;
+                }
             }
 
             auto vmtIt = vmtInfoMap.find(matLower);
@@ -1487,6 +1624,10 @@ std::vector<MeshData> ModelLoader::buildMeshes(
         }
 
         if (!mesh.indices.empty()) {
+            // Remember which source MDL mesh this is: shadowOnly variants are
+            // skipped above, so the index in `result` diverges from the index
+            // in ParsedMdl::meshes and material lookup must use the source one.
+            mesh.srcMeshIdx = meshIdx;
             result.push_back(std::move(mesh));
         }
     }
@@ -1556,11 +1697,15 @@ std::vector<MeshData> ModelLoader::buildMeshes(
 }
 
 float ModelLoader::computeMinZ(const std::vector<MeshData>& meshes) {
-    float minZ = 0.0f;
+    // Start at +inf, not 0: with 0 as the initial value a model whose lowest
+    // vertex sits above the origin returns 0 (never corrected -> it floats
+    // that far above the ground) and any model with minY>0 is treated as
+    // already planted. Only clamp back to 0 when the model is empty.
+    float minZ = std::numeric_limits<float>::max();
     for (const auto& mesh : meshes) {
         for (const auto& v : mesh.vertices) {
             if (v.y < minZ) minZ = v.y;
         }
     }
-    return minZ;
+    return (minZ == std::numeric_limits<float>::max()) ? 0.0f : minZ;
 }

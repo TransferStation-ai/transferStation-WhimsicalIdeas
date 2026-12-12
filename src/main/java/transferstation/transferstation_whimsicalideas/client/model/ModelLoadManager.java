@@ -34,7 +34,8 @@ public class ModelLoadManager {
     // 26: 在磁盘缓存中持久化 shaderType，命中时无需重新解析 VMT
     // 29: invBindMatrices 构建方式改为渲染同名世界矩阵求逆（修复静止错位）
     // 30: SourceModelData 增加程序骨骼/序列/flex 元数据（axisInterpBones 等），磁盘缓存同步持久化
-    private static final int CACHE_FORMAT_VERSION = 30;
+    // 31: 取消磁盘缓存中的全分辨率纹理像素块（C1/C2：纹理改为按 sourcePath 按需重建）
+    private static final int CACHE_FORMAT_VERSION = 31;
 
     private static final Map<String, SourceModelData> modelCache = Collections.synchronizedMap(new LinkedHashMap<>() {
         @Override
@@ -47,6 +48,16 @@ public class ModelLoadManager {
     private static final int MAX_RETRIES = 3;
     private static final long BASE_RETRY_DELAY_MS = 500;
 
+    /** C1 扫描期 VTF 解码上限：只解 ≤256² 的 mip 供颜色/注册判定（几 KB/张），
+     *  全质量像素由 TextureColorResolver 按 sourcePath 在真正需要时重解。 */
+    private static final int SCAN_THUMB_MAX_DIM = 256;
+
+    /** C3：本会话已确认 "Image is not allocated" 的贴图 key —— 直接放弃，不再重试 */
+    private static final Set<String> textureAllocFailures = ConcurrentHashMap.newKeySet();
+
+    /** C4：本会话已彻底失败的模型包 —— 负缓存，渲染循环不得反复触发全量重解析 */
+    private static final Set<String> failedLoadPackages = ConcurrentHashMap.newKeySet();
+
     // Concurrent loading limiter (max 4 concurrent loads)
     private static final int MAX_CONCURRENT_LOADS = 4;
     private static final Semaphore loadSemaphore = new Semaphore(MAX_CONCURRENT_LOADS);
@@ -55,6 +66,9 @@ public class ModelLoadManager {
     private static final long MEMORY_WARNING_THRESHOLD_BYTES = 512L * 1024 * 1024;
 
     private static final TextureColorResolver colorResolver = new TextureColorResolver();
+    /** Phase-A probe: buildMeshesForLod call count per session (crash log showed 20x; target 1x). */
+    static final java.util.concurrent.atomic.AtomicInteger BUILD_MESHES_COUNT =
+        new java.util.concurrent.atomic.AtomicInteger();
     private static Path cacheDir = null;
 
     private static final Map<String, CompletableFuture<SourceModelData>> loadingFutures = new ConcurrentHashMap<>();
@@ -162,6 +176,12 @@ public class ModelLoadManager {
      * On native parser failure, gracefully fallback to Java parser.
      */
     private static SourceModelData loadModelWithRetry(Path packageDir) {
+        // C4：本会话已确认失败的包直接短路，渲染循环不得反复触发重解析
+        String failedKey = packageDir.toAbsolutePath().toString();
+        if (failedLoadPackages.contains(failedKey)) {
+            return null;
+        }
+
         ModelParserStrategy strategy = ModelParserProvider.getStrategy();
         Exception lastException = null;
 
@@ -219,6 +239,13 @@ public class ModelLoadManager {
                 LOGGER.warn("[ModelLoadManager] Load attempt {}/{} failed for {}: {}",
                     attempt + 1, MAX_RETRIES + 1, packageDir, e.getMessage());
 
+                // C3：纹理分配失败（Java 堆 OOM 的前兆）——立即停止重试，
+                // 避免反复解码 4096 贴图把系统提交量推向上限
+                if (e.getMessage() != null && e.getMessage().contains("Image is not allocated")) {
+                    LOGGER.error("[ModelLoadManager] Texture allocation failure for {}; aborting retries (C3)", packageDir);
+                    break;
+                }
+
                 // On native parser error, try Java fallback before next retry
                 if (strategy.isAvailable() && !(strategy instanceof JavaModelParserStrategy)) {
                     LOGGER.info("[ModelLoadManager] Falling back to Java parser for {}", packageDir);
@@ -229,12 +256,22 @@ public class ModelLoadManager {
         }
 
         LOGGER.error("[ModelLoadManager] All {} attempts failed for {}", MAX_RETRIES + 1, packageDir, lastException);
+        // C4：会话级负缓存 —— 失败的包不再重试（旧会话实测 20x 重复解析的成因）
+        failedLoadPackages.add(failedKey);
         return null;
     }
 
     public static SourceModelData loadModel(Path packageDir) {
+        // C4：会话负缓存 —— 渲染循环驱动的同步入口失败后不再重复解析
+        if (failedLoadPackages.contains(packageDir.toAbsolutePath().toString())) {
+            return null;
+        }
         ModelParserStrategy strategy = ModelParserProvider.getStrategy();
-        return loadModel(packageDir, strategy);
+        SourceModelData result = loadModel(packageDir, strategy);
+        if (result == null || result.meshes.isEmpty()) {
+            failedLoadPackages.add(packageDir.toAbsolutePath().toString());
+        }
+        return result;
     }
 
     /**
@@ -548,7 +585,7 @@ public class ModelLoadManager {
         if (matchedVtf != null) {
             VtfParser.VtfImageData vtf = vtfCache.get(matchedVtf);
             if (vtf != null && vtf.image != null) {
-                return registerTexture(matchedVtf, vtf.image);
+                return registerTexture(matchedVtf, vtf);
             }
         }
 
@@ -1366,36 +1403,9 @@ public class ModelLoadManager {
                     data.meshFlexAnimations.add(flexList);
                 }
 
-                // 从缓存中恢复解码后的纹理像素，避免重新解析 VTF
-                try {
-                    String regKey;
-                    while (!(regKey = dis.readUTF()).equals("__END__")) {
-                        int w = dis.readInt();
-                        int h = dis.readInt();
-                        int len = dis.readInt();
-                        int[] px = new int[len];
-                        for (int i = 0; i < len; i++) px[i] = dis.readInt();
-                        if (colorResolver.getRegistered(regKey) == null) {
-                            BufferedImage img = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
-                            img.setRGB(0, 0, w, h, px, 0, w);
-                            String key = regKey.substring("gmod_".length()).replace('_', '/');
-                            ResourceLocation loc = registerTexture(key, img);
-                            colorResolver.markComplete(regKey, loc, extractCenterPixelColor(img), false, false, false);
-                        }
-                    }
-                    LOGGER.debug("[ModelLoadManager] Restored decoded textures from disk cache for {}", packageDir);
-                } catch (Exception e) {
-                    LOGGER.debug("[ModelLoadManager] Failed to restore decoded textures from cache (falling back to VTF re-parse): {}", e.getMessage());
-                }
-
-                // 确保所有 mesh 纹理在资源重载后能正确重新注册
-                // 如果 DynamicTexture 因资源重载而被销毁，则 ensureTextureRegistered
-                // 会为每个 mesh 的 texture 重新创建 DynamicTexture 并注册到 TextureManager
-                for (SourceModelData.MeshData mesh : data.meshes) {
-                    if (mesh.texture != null) {
-                        colorResolver.ensureTextureRegistered(mesh.texture);
-                    }
-                }
+                // C1（缓存格式 v31）：磁盘缓存不再携带全分辨率纹理像素。
+                // 缓存命中后由 reRegisterTexturesFromCache() 扫描材料目录
+                // （缩略解码 + sourcePath），渲染期按需重建 DynamicTexture。
 
                 LOGGER.info("[ModelLoadManager] Disk cache hit for {}: {} meshes", packageDir, data.meshes.size());
                 return data;
@@ -1434,14 +1444,15 @@ public class ModelLoadManager {
                 String key = relativePath(materialsDir, f);
                 String regKey = "gmod_" + key.replace('/', '_').replace('\\', '_').replace('.', '_').toLowerCase(Locale.ROOT);
                 try {
-                    VtfParser.VtfImageData vtf = VtfParser.parse(Files.readAllBytes(f));
+                    // C1：缩略解码（≤256²）只取注册所需颜色；sourcePath 供渲染期
+                    // ensureTextureRegistered 按需重解全质量像素（≤2048）。
+                    VtfParser.VtfImageData vtf = VtfParser.parse(Files.readAllBytes(f), SCAN_THUMB_MAX_DIM);
+                    vtf.sourcePath = f.toString();
                     if (vtf.image != null) {
                         vtfDataMap.put(regKey, vtf);
-                        if (colorResolver.getRegistered(regKey) == null) {
-                            ResourceLocation loc = registerTexture(key, vtf.image);
-                            colorResolver.markComplete(regKey, loc, extractCenterPixelColor(vtf.image), false, false, false);
-                            tracker.incrementResolved();
-                        }
+                        // 惰性注册：registerTexture 内部按 hash key 去重并 markComplete
+                        registerTexture(key, vtf);
+                        tracker.incrementResolved();
                     } else {
                         colorResolver.markFailed(regKey, "VTF parse returned null image");
                         tracker.incrementFailed();
@@ -1482,7 +1493,7 @@ public class ModelLoadManager {
                 .replace('.', '_').toLowerCase(Locale.ROOT);
             VtfParser.VtfImageData vtf = vtfDataMap.get(persistedRegKey);
             if (vtf != null && vtf.image != null) {
-                registerTexture(lookupKey, vtf.image);
+                registerTexture(lookupKey, vtf);
                 restoredCount++;
             } else {
                 // Last resort: search vtfDataMap by filename match
@@ -1490,7 +1501,7 @@ public class ModelLoadManager {
                 boolean found = false;
                 for (Map.Entry<String, VtfParser.VtfImageData> e : vtfDataMap.entrySet()) {
                     if (e.getKey().contains(fileName)) {
-                        registerTexture(lookupKey, e.getValue().image);
+                        registerTexture(lookupKey, e.getValue());
                         restoredCount++;
                         found = true;
                         break;
@@ -1824,40 +1835,9 @@ public class ModelLoadManager {
                     }
                 }
 
-                // 持久化解码后的纹理像素，使磁盘缓存命中时无需重新解析 VTF
-                try {
-                    Path materialsDir = findMaterialsDir(packageDir);
-                    if (materialsDir != null && Files.exists(materialsDir)) {
-                        try (Stream<Path> walk = Files.walk(materialsDir, 8)) {
-                            List<Path> files = walk.filter(Files::isRegularFile)
-                                .filter(f -> f.getFileName().toString().toLowerCase().endsWith(".vtf"))
-                                .toList();
-                            for (Path f : files) {
-                                String key = relativePath(materialsDir, f);
-                                String regKey = "gmod_" + key.replace('/', '_').replace('\\', '_').replace('.', '_').toLowerCase(Locale.ROOT);
-                                try {
-                                    VtfParser.VtfImageData vtf = VtfParser.parse(Files.readAllBytes(f));
-                                    if (vtf.image != null) {
-                                        int w = vtf.image.getWidth();
-                                        int h = vtf.image.getHeight();
-                                        int[] px = new int[w * h];
-                                        vtf.image.getRGB(0, 0, w, h, px, 0, w);
-                                        dos.writeUTF(regKey);
-                                        dos.writeInt(w);
-                                        dos.writeInt(h);
-                                        dos.writeInt(px.length);
-                                        for (int p : px) dos.writeInt(p);
-                                    }
-                                } catch (Exception e) {
-                                    LOGGER.debug("[ModelLoadManager] Skipping VTF for texture persistence: {} - {}", f.getFileName(), e.getMessage());
-                                }
-                            }
-                        }
-                    }
-                } catch (Exception e) {
-                    LOGGER.debug("[ModelLoadManager] Texture persistence failed (geometry cache still saved): {}", e.getMessage());
-                }
-                dos.writeUTF("__END__");
+                // C1（缓存格式 v31）：不再持久化全分辨率纹理像素 —— 旧实现会在
+                // 保存时全量重解析 VTF 并写入 int[]×N（GB 级峰值 + 巨大缓存文件）。
+                // 纹理由 reRegisterTexturesFromCache 扫描 + 渲染期按需重建。
             }
             Files.write(cacheFile, bos.toByteArray());
             LOGGER.debug("[ModelLoadManager] Saved model to disk cache: {} ({} bytes)", cacheFile.getFileName(), bos.size());
@@ -2333,7 +2313,7 @@ public class ModelLoadManager {
                 if (matchedVtf != null) {
                     VtfParser.VtfImageData vtf = vtfCache.get(matchedVtf);
                     if (vtf != null && vtf.image != null) {
-                        texture = registerTexture(matchedVtf, vtf.image);
+                        texture = registerTexture(matchedVtf, vtf);
                         vtfKey = matchedVtf;
                         // Read VMT properties if available
                         VmtParser.VmtMaterial mat = vmtCache.get(matchedVtf);
@@ -2360,7 +2340,7 @@ public class ModelLoadManager {
                                 if (nrmVtf != null) {
                                     VtfParser.VtfImageData nrmImage = vtfCache.get(nrmVtf);
                                     if (nrmImage != null && nrmImage.image != null) {
-                                        normalMap = registerTexture(nrmVtf, nrmImage.image);
+                                        normalMap = registerTexture(nrmVtf, nrmImage);
                                     }
                                 }
                             }
@@ -2377,7 +2357,7 @@ public class ModelLoadManager {
                         if (luaMatch != null) {
                             VtfParser.VtfImageData vtf = vtfCache.get(luaMatch);
                             if (vtf != null && vtf.image != null) {
-                                texture = registerTexture(luaMatch, vtf.image);
+                                texture = registerTexture(luaMatch, vtf);
                                 vtfKey = luaMatch;
                                 break;
                             }
@@ -2390,7 +2370,7 @@ public class ModelLoadManager {
                     String firstKey = vtfCache.keySet().iterator().next();
                     VtfParser.VtfImageData vtf = vtfCache.get(firstKey);
                     if (vtf != null && vtf.image != null) {
-                        texture = registerTexture(firstKey, vtf.image);
+                        texture = registerTexture(firstKey, vtf);
                         vtfKey = firstKey;
                     }
                 }
@@ -2465,7 +2445,9 @@ public class ModelLoadManager {
                             }
                         } else if (name.endsWith(".vtf")) {
                             try {
-                                VtfParser.VtfImageData vtf = VtfParser.parse(Files.readAllBytes(f));
+                                // C1：扫描期缩略解码（≤256²），全质量像素渲染期按 sourcePath 重解
+                                VtfParser.VtfImageData vtf = VtfParser.parse(Files.readAllBytes(f), SCAN_THUMB_MAX_DIM);
+                                vtf.sourcePath = f.toString();
                                 if (vtf.image != null) {
                                     if (!vtfCache.containsKey(key)) {
                                         vtfCache.put(key, vtf);
@@ -2482,6 +2464,7 @@ public class ModelLoadManager {
                                 vtf.height = fallback.getHeight();
                                 vtf.image = fallback;
                                 vtf.format = 0;
+                                vtf.sourcePath = f.toString();
                                 if (!vtfCache.containsKey(key)) {
                                     vtfCache.put(key, vtf);
                                 }
@@ -2498,6 +2481,7 @@ public class ModelLoadManager {
                                         vtf.height = img.getHeight();
                                         vtf.image = img;
                                         vtf.format = 0;
+                                        vtf.sourcePath = f.toString();
                                         vtfCache.put(vtfKey, vtf);
                                     }
                                 }
@@ -2631,6 +2615,8 @@ public class ModelLoadManager {
         int mdlModelCount = mdl.models.size();
         LOGGER.info("[ModelLoadManager] buildMeshes: VVD vertices={}, VTX meshes={}, MDL meshes={}, MDL models={}",
             vvdVerts.size(), vtxMeshCount, mdlMeshCount, mdlModelCount);
+        BUILD_MESHES_COUNT.incrementAndGet();
+        MemoryProbe.ensureStarted();
 
         if (vtxMeshCount != mdlMeshCount) {
             LOGGER.warn("[ModelLoadManager] MESH COUNT MISMATCH: VTX={} vs MDL={} - triangles may be misaligned!",
@@ -3274,7 +3260,9 @@ public class ModelLoadManager {
                             vtfCount++;
                             String key = relativePath(materialsDir, f);
                             try {
-                                VtfParser.VtfImageData vtf = VtfParser.parse(Files.readAllBytes(f));
+                                // C1：扫描期缩略解码（≤256²），全质量像素渲染期按 sourcePath 重解
+                                VtfParser.VtfImageData vtf = VtfParser.parse(Files.readAllBytes(f), SCAN_THUMB_MAX_DIM);
+                                vtf.sourcePath = f.toString();
                                 if (vtf.image != null) {
                                     if (!vtfCache.containsKey(key)) {
                                         vtfCache.put(key, vtf);
@@ -3293,6 +3281,7 @@ public class ModelLoadManager {
                                 vtf.height = fallback.getHeight();
                                 vtf.image = fallback;
                                 vtf.format = 0;
+                                vtf.sourcePath = f.toString();
                                 if (!vtfCache.containsKey(key)) {
                                     vtfCache.put(key, vtf);
                                     LOGGER.info("[ModelLoadManager] PNG/JPG fallback for VTF: {} ({}x{})", f.getFileName(), fallback.getWidth(), fallback.getHeight());
@@ -3312,6 +3301,7 @@ public class ModelLoadManager {
                                         vtf.height = img.getHeight();
                                         vtf.image = img;
                                         vtf.format = 0;
+                                        vtf.sourcePath = f.toString();
                                         vtfCache.put(vtfKey, vtf);
                                     }
                                 }
@@ -3484,7 +3474,7 @@ public class ModelLoadManager {
                     VtfParser.VtfImageData vtf = vtfCache.get(vtfMatch);
                     if (vtf != null && vtf.image != null) {
                         VmtParser.VmtMaterial mat = findVmtForTexture(luaNorm, vmtCache);
-                        ResourceLocation loc = registerTexture(vtfMatch, vtf.image);
+                        ResourceLocation loc = registerTexture(vtfMatch, vtf);
                         if (mat != null) {
                             return buildFullMeshTextureInfo(mat, loc, vtfMatch, vtfCache, cdPrefixes);
                         }
@@ -3500,7 +3490,7 @@ public class ModelLoadManager {
                         if (vtfKey != null) {
                             VtfParser.VtfImageData vtf = vtfCache.get(vtfKey);
                             if (vtf != null && vtf.image != null) {
-                                ResourceLocation loc = registerTexture(vtfKey, vtf.image);
+                                ResourceLocation loc = registerTexture(vtfKey, vtf);
                                 return buildFullMeshTextureInfo(e.getValue(), loc, vtfKey, vtfCache, cdPrefixes);
                             }
                         }
@@ -3540,7 +3530,7 @@ public class ModelLoadManager {
                                 VtfParser.VtfImageData vtf = vtfCache.get(vtfKey);
                                 if (vtf != null && vtf.image != null) {
                                     VmtParser.VmtMaterial mat = e.getValue();
-                                    ResourceLocation loc = registerTexture(vtfKey, vtf.image);
+                                    ResourceLocation loc = registerTexture(vtfKey, vtf);
                                     return buildFullMeshTextureInfo(mat, loc, vtfKey, vtfCache, cdPrefixes);
                                 }
                             }
@@ -3564,7 +3554,7 @@ public class ModelLoadManager {
                                 VtfParser.VtfImageData vtf = vtfCache.get(vtfKey);
                                 if (vtf != null && vtf.image != null) {
                                     VmtParser.VmtMaterial mat = e.getValue();
-                                    ResourceLocation loc = registerTexture(vtfKey, vtf.image);
+                                    ResourceLocation loc = registerTexture(vtfKey, vtf);
                                     return buildFullMeshTextureInfo(mat, loc, vtfKey, vtfCache, cdPrefixes);
                                 }
                             }
@@ -3580,7 +3570,7 @@ public class ModelLoadManager {
                     if (key.equals(candidate)
                         || key.endsWith("/" + candidate)
                         || candidate.endsWith("/" + key)) {
-                        ResourceLocation loc = registerTexture(e.getKey(), e.getValue().image);
+                        ResourceLocation loc = registerTexture(e.getKey(), e.getValue());
                         return SourceModelData.MeshTextureInfo.simple(loc, null, false, false, false, e.getKey(), null);
                     }
                 }
@@ -3593,7 +3583,7 @@ public class ModelLoadManager {
                 String kSimple = e.getKey().toLowerCase();
                 kSimple = kSimple.contains("/") ? kSimple.substring(kSimple.lastIndexOf('/') + 1) : kSimple;
                 if (kSimple.equals(simpleName)) {
-                    ResourceLocation loc = registerTexture(e.getKey(), e.getValue().image);
+                    ResourceLocation loc = registerTexture(e.getKey(), e.getValue());
                     return SourceModelData.MeshTextureInfo.simple(loc, null, false, false, false, e.getKey(), null);
                 }
             }
@@ -3639,7 +3629,7 @@ public class ModelLoadManager {
                     VmtParser.VmtMaterial mat = findVmtForTexture(candidate, vmtCache);
                     VtfParser.VtfImageData vtf = vtfCache.get(matchedVtfKey);
                     if (vtf != null && vtf.image != null) {
-                        ResourceLocation loc = registerTexture(matchedVtfKey, vtf.image);
+                        ResourceLocation loc = registerTexture(matchedVtfKey, vtf);
                         if (mat != null) {
                             return buildFullMeshTextureInfo(mat, loc, matchedVtfKey, vtfCache, cdPrefixes);
                         }
@@ -3658,7 +3648,7 @@ public class ModelLoadManager {
                     VtfParser.VtfImageData vtf = vtfCache.get(entry.getValue());
                     if (vtf != null && vtf.image != null) {
                         VmtParser.VmtMaterial mat = vmtCache.get(entry.getKey());
-                        ResourceLocation loc = registerTexture(entry.getValue(), vtf.image);
+                        ResourceLocation loc = registerTexture(entry.getValue(), vtf);
                         if (mat != null) {
                             return buildFullMeshTextureInfo(mat, loc, entry.getValue(), vtfCache, cdPrefixes);
                         }
@@ -3734,7 +3724,7 @@ public class ModelLoadManager {
         if (vtfKey != null) {
             VtfParser.VtfImageData vtf = vtfCache.get(vtfKey);
             if (vtf != null && vtf.image != null) {
-                return registerTexture(vtfKey, vtf.image);
+                return registerTexture(vtfKey, vtf);
             }
         }
 
@@ -3746,7 +3736,7 @@ public class ModelLoadManager {
                 if (vtfKey != null) {
                     VtfParser.VtfImageData vtf = vtfCache.get(vtfKey);
                     if (vtf != null && vtf.image != null) {
-                        return registerTexture(vtfKey, vtf.image);
+                        return registerTexture(vtfKey, vtf);
                     }
                 }
             }
@@ -3757,7 +3747,7 @@ public class ModelLoadManager {
         for (Map.Entry<String, VtfParser.VtfImageData> e : vtfCache.entrySet()) {
             String key = e.getKey().toLowerCase();
             if (key.contains(simpleName) || key.endsWith("/" + simpleName)) {
-                return registerTexture(e.getKey(), e.getValue().image);
+                return registerTexture(e.getKey(), e.getValue());
             }
         }
 
@@ -3780,7 +3770,7 @@ public class ModelLoadManager {
         if (vtfKey != null) {
             VtfParser.VtfImageData vtf = vtfCache.get(vtfKey);
             if (vtf != null && vtf.image != null) {
-                return registerTexture(vtfKey, vtf.image);
+                return registerTexture(vtfKey, vtf);
             }
         }
         
@@ -3792,7 +3782,7 @@ public class ModelLoadManager {
                 if (vtfKey != null) {
                     VtfParser.VtfImageData vtf = vtfCache.get(vtfKey);
                     if (vtf != null && vtf.image != null) {
-                        return registerTexture(vtfKey, vtf.image);
+                        return registerTexture(vtfKey, vtf);
                     }
                 }
             }
@@ -3803,7 +3793,7 @@ public class ModelLoadManager {
         for (Map.Entry<String, VtfParser.VtfImageData> e : vtfCache.entrySet()) {
             String key = e.getKey().toLowerCase();
             if (key.contains(simpleName) || key.endsWith("/" + simpleName)) {
-                return registerTexture(e.getKey(), e.getValue().image);
+                return registerTexture(e.getKey(), e.getValue());
             }
         }
         
@@ -3888,7 +3878,20 @@ public class ModelLoadManager {
         return null;
     }
 
+    /** C1/C2 入口：传入 VtfImageData 时附带 sourcePath，供渲染期按需重解全质量像素 */
+    private static ResourceLocation registerTexture(String key, VtfParser.VtfImageData vtf) {
+        if (vtf == null || vtf.image == null) {
+            return ResourceLocation.parse("minecraft:textures/block/white_concrete.png");
+        }
+        return registerTexture(key, vtf.image, vtf.sourcePath);
+    }
+
     private static ResourceLocation registerTexture(String key, BufferedImage image) {
+        return registerTexture(key, image, null);
+    }
+
+    private static ResourceLocation registerTexture(String key, BufferedImage image, String sourcePath) {
+        MemoryProbe.ensureStarted();
         // Build a key that stays distinct per actual source texture. The previous
         // implementation collapsed '/' and '.' to '_', so two textures whose paths
         // differed only by separators/extension collided and the first registered
@@ -3897,29 +3900,42 @@ public class ModelLoadManager {
         String normalizedKey = key.toLowerCase(Locale.ROOT).replace('\\', '/').replace(' ', '_');
         String regKey = "gmod_" + normalizedKey + "_" + Integer.toHexString(key.hashCode());
 
-        ResourceLocation existing = colorResolver.getRegistered(regKey);
-        if (existing != null) return existing;
+        // 去重：直接查 entries。旧实现走 getRegistered(regKey)，它会再加一次
+        // "gmod_" 前缀导致永远 miss，同一贴图在每次扫描时都被重复注册。
+        TextureColorResolver.TextureEntry existing = colorResolver.getEntry(regKey);
+        if (existing != null && existing.getResourceLocation() != null) {
+            if (sourcePath != null && existing.getSourcePath() == null) {
+                existing.setSourcePath(sourcePath);
+            }
+            return existing.getResourceLocation();
+        }
+        // C3：本会话已确认分配失败（"Image is not allocated"），直接给白纹理，不再尝试
+        if (textureAllocFailures.contains(regKey)) {
+            return ResourceLocation.parse("minecraft:textures/block/white_concrete.png");
+        }
 
         ResourceLocation loc = ResourceLocation.parse("transferstation_whimsicalideas:textures/generated/" + regKey);
 
         try {
-            NativeImage nativeImage = TextureColorResolver.bufferedImageToNativeImage(image);
             int color = extractCenterPixelColor(image);
-            Minecraft mc = Minecraft.getInstance();
-            if (mc.isSameThread()) {
-                // 复用已有 DynamicTexture 实例（applyNativeImage 内部处理），
-                // 避免重新注册关闭旧实例导致 flipFrame 时 NPE。
-                colorResolver.applyNativeImage(loc, nativeImage);
-                colorResolver.markComplete(regKey, loc, color, false, false, false, nativeImage);
-            } else {
-                mc.execute(() -> {
-                    colorResolver.applyNativeImage(loc, nativeImage);
-                    colorResolver.markComplete(regKey, loc, color, false, false, false, nativeImage);
-                });
+            // C1/C2 惰性注册：只记录 loc / 颜色 / 源路径，不在此创建 NativeImage +
+            // DynamicTexture（原生 GL 渲染路径根本不用 MC 纹理；Java 回退渲染路径
+            // 在真正采样时由 ensureTextureRegistered() 按 sourcePath 按需构建）。
+            colorResolver.markComplete(regKey, loc, color, false, false, false);
+            TextureColorResolver.TextureEntry entry = colorResolver.getEntry(regKey);
+            if (entry != null && sourcePath != null) {
+                entry.setSourcePath(sourcePath);
             }
-            LOGGER.debug("[ModelLoadManager] Registered texture: {} ({}x{})", loc, image.getWidth(), image.getHeight());
+            if (sourcePath == null) {
+                LOGGER.warn("[ModelLoadManager] Registered texture WITHOUT sourcePath (lazy rebuild impossible): {} ({}x{})",
+                        loc, image.getWidth(), image.getHeight());
+            }
+            LOGGER.debug("[ModelLoadManager] Registered texture (lazy): {} ({}x{})", loc, image.getWidth(), image.getHeight());
             return loc;
         } catch (Exception e) {
+            if (e.getMessage() != null && e.getMessage().contains("not allocated")) {
+                textureAllocFailures.add(regKey);
+            }
             colorResolver.markFailed(regKey, e.getMessage());
             LOGGER.warn("[ModelLoadManager] Failed to register texture {}: {}", regKey, e.getMessage());
             return ResourceLocation.parse("minecraft:textures/block/white_concrete.png");
@@ -4010,7 +4026,12 @@ public class ModelLoadManager {
                         } catch (Exception ignored) {}
                     }
                     if (img != null) {
-                        return registerTexture("vguiicon_" + cand, img);
+                        ResourceLocation iconLoc = registerTexture("vguiicon_" + cand, img, iconPath.toString());
+                        // 图标是惰性注册的例外：GmodModelScreen 直接 blit iconLoc，
+                        // 不走 ensureTextureRegistered —— 这里强制构建一次。
+                        // 图标都是小图（≤256²），成本可忽略。
+                        colorResolver.ensureTextureRegistered(iconLoc);
+                        return iconLoc;
                     }
                 }
             }

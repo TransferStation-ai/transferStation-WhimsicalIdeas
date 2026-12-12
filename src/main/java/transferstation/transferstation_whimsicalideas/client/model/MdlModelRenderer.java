@@ -411,6 +411,7 @@ public class MdlModelRenderer {
                 && !nativeHandleCache.containsKey(modelName)
                 && !nativeLoadFailed.contains(modelName)) {
                 try {
+                    MemoryProbe.ensureStarted();
                     long handle = GmodNativeBridge.nativeLoadModel(
                         modelsDir.toAbsolutePath().toString(),
                         modelName
@@ -790,10 +791,15 @@ public class MdlModelRenderer {
         } catch (Exception ignored) {}
         poseStack.scale(mdlScale, mdlScale, mdlScale);
 
+        // Lift the model so its lowest vertex sits exactly on the origin
+        // (unconditional -minZ, matching JavaModelRenderer.renderWithData).
+        // The old `if (minZ < -0.001f) translate(0, -minZ + 4.0f, 0)` had two
+        // bugs: the condition skipped models whose minY > 0 (left floating at
+        // minY), and the hard-coded +4.0f shoved every other model 4 model
+        // units = 4 * (mdlScale) * (bbHeight/1.8) blocks into the air
+        // (~0.10 blocks on a 1.8-tall entity), so heels never touched ground.
         float minZ = GmodNativeBridge.nativeGetMinZ(handle);
-        if (minZ < -0.001f) {
-            poseStack.translate(0.0, -minZ + 4.0f, 0.0);
-        }
+        poseStack.translate(0.0, -minZ, 0.0);
 
         PoseStack.Pose pose = poseStack.last();
         Matrix4f matrix = pose.pose();

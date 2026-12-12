@@ -3,7 +3,9 @@
 #include <iostream>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <cmath>
+#include <fstream>
 #include <unordered_map>
 #include <utility>
 
@@ -51,6 +53,14 @@ typedef void (GL_API* GL_TEXPARAMETERI)(uint32_t, uint32_t, int);
 typedef void (GL_API* GL_GENERATEMIPMAP)(uint32_t);
 typedef void (GL_API* GL_GETINTEGERV)(uint32_t, int*);
 typedef uint32_t (GL_API* GL_GETERROR)(void);
+typedef void (GL_API* GL_GETBOOLEANV)(uint32_t, uint8_t*);
+typedef void (GL_API* GL_GETTEXIMAGE)(uint32_t, int, uint32_t, uint32_t, void*);
+typedef void (GL_API* GL_GETTEXLEVELPARAMETERIV)(uint32_t, int, uint32_t, int*);
+typedef void (GL_API* GL_GENQUERIES)(int, uint32_t*);
+typedef void (GL_API* GL_BEGINQUERY)(uint32_t, uint32_t);
+typedef void (GL_API* GL_ENDQUERY)(uint32_t);
+typedef void (GL_API* GL_GETQUERYOBJECTUI64V)(uint32_t, uint32_t, uint64_t*);
+typedef void (GL_API* GL_DELETEQUERIES)(int, const uint32_t*);
 
 // Global function pointers (loaded once during initialize)
 static GL_GENVERTEXARRAYS     glGenVertexArrays = nullptr;
@@ -92,12 +102,37 @@ static GL_BINDTEXTURE         glBindTexture = nullptr;
 static GL_GENTEXTURES         glGenTextures = nullptr;
 static GL_DELETETEXTURES      glDeleteTextures = nullptr;
 static GL_TEXIMAGE2D          glTexImage2D = nullptr;
+typedef void (GL_API* GL_COMPRESSEDTEXIMAGE2D)(uint32_t target, int level, uint32_t internalformat,
+                                               int width, int height, int border,
+                                               int imageSize, const void* data);
+static GL_COMPRESSEDTEXIMAGE2D glCompressedTexImage2D = nullptr;
+// Set once a level-0 compressed upload raises a GL error: the driver has no
+// S3TC, so every later sheet skips straight to the RGBA fallback.
+static bool s_s3tcDisabled = false;
 static GL_TEXPARAMETERI       glTexParameteri = nullptr;
 static GL_GENERATEMIPMAP      glGenerateMipmap = nullptr;
 static GL_GETINTEGERV         glGetIntegerv = nullptr;
 static GL_GETERROR            glGetError = nullptr;
 typedef int (GL_API* GL_ISENABLED)(uint32_t);
 static GL_ISENABLED           glIsEnabled = nullptr;
+static GL_GETBOOLEANV         glGetBooleanv = nullptr;
+static GL_GETTEXIMAGE         glGetTexImage = nullptr;
+static GL_GETTEXLEVELPARAMETERIV glGetTexLevelParameteriv = nullptr;
+static GL_GENQUERIES          glGenQueries = nullptr;
+static GL_BEGINQUERY          glBeginQuery = nullptr;
+static GL_ENDQUERY            glEndQuery = nullptr;
+static GL_GETQUERYOBJECTUI64V glGetQueryObjectui64v = nullptr;
+static GL_DELETEQUERIES       glDeleteQueries = nullptr;
+
+// Append one line to the shared runtime diagnostic report (same file the
+// native_bridge report uses; append mode keeps sections together).
+static void appendDiagLine(const std::string& s) {
+    if (const char* tmp = std::getenv("TEMP")) {
+        std::ofstream f(std::string(tmp) + "\\opencode\\native_tex_report.txt",
+                        std::ios::app);
+        if (f) f << s << '\n';
+    }
+}
 
 #define LOAD_GL_FUNC(name, var) \
     do { \
@@ -112,6 +147,11 @@ static GL_ISENABLED           glIsEnabled = nullptr;
 // OpenGL constants
 constexpr uint32_t GL_ARRAY_BUFFER = 0x8892;
 constexpr uint32_t GL_ELEMENT_ARRAY_BUFFER = 0x8893;
+// S3TC / DXT (GL_EXT_texture_compression_s3tc); 0x83F1 is the RGBA DXT1
+// variant so 1-bit-alpha VTF DXT1 blocks keep their punch-through.
+constexpr uint32_t GL_COMPRESSED_RGBA_S3TC_DXT1_EXT = 0x83F1;
+constexpr uint32_t GL_COMPRESSED_RGBA_S3TC_DXT3_EXT = 0x83F2;
+constexpr uint32_t GL_COMPRESSED_RGBA_S3TC_DXT5_EXT = 0x83F3;
 constexpr uint32_t GL_STATIC_DRAW = 0x88E4;
 constexpr uint32_t GL_FALSE = 0;
 constexpr uint32_t GL_FLOAT = 0x1406;
@@ -135,6 +175,12 @@ constexpr uint32_t GL_LINEAR = 0x2601;
 constexpr uint32_t GL_LINEAR_MIPMAP_LINEAR = 0x2703;
 constexpr uint32_t GL_GENERATE_MIPMAP = 0x8191;
 constexpr uint32_t GL_DEPTH_TEST = 0x0B71;
+constexpr uint32_t GL_CULL_FACE = 0x0B44;
+constexpr uint32_t GL_DEPTH_WRITEMASK = 0x0B72;
+constexpr uint32_t GL_TEXTURE_WIDTH = 0x1000;
+constexpr uint32_t GL_TEXTURE_HEIGHT = 0x1001;
+constexpr uint32_t GL_SAMPLES_PASSED = 0x8914;
+constexpr uint32_t GL_QUERY_RESULT = 0x8866;
 constexpr uint32_t GL_LEQUAL = 0x0203;
 constexpr uint32_t GL_BLEND = 0x0BE2;
 constexpr uint32_t GL_SRC_ALPHA = 0x0302;
@@ -310,11 +356,30 @@ bool GlRenderer::initialize() {
     LOAD_GL_FUNC(glGenTextures, glGenTextures);
     LOAD_GL_FUNC(glDeleteTextures, glDeleteTextures);
     LOAD_GL_FUNC(glTexImage2D, glTexImage2D);
+    // Non-fatal (GL 1.3 entry point): when absent, uploadCompressedTexture()
+    // returns 0 and callers fall back to the RGBA decode+upload path.
+    glCompressedTexImage2D = reinterpret_cast<GL_COMPRESSEDTEXIMAGE2D>(
+        glPlatformLoadProc("glCompressedTexImage2D"));
     LOAD_GL_FUNC(glTexParameteri, glTexParameteri);
     LOAD_GL_FUNC(glGenerateMipmap, glGenerateMipmap);
     LOAD_GL_FUNC(glGetIntegerv, glGetIntegerv);
     LOAD_GL_FUNC(glGetError, glGetError);
     LOAD_GL_FUNC(glIsEnabled, glIsEnabled);
+    // Optional diagnostics entry points (non-fatal: dump* helpers null-check).
+    glGetBooleanv = reinterpret_cast<GL_GETBOOLEANV>(
+        glPlatformLoadProc("glGetBooleanv"));
+    glGetTexImage = reinterpret_cast<GL_GETTEXIMAGE>(
+        glPlatformLoadProc("glGetTexImage"));
+    glGetTexLevelParameteriv = reinterpret_cast<GL_GETTEXLEVELPARAMETERIV>(
+        glPlatformLoadProc("glGetTexLevelParameteriv"));
+    // Occlusion-query probes for the first draws (diagnostics, non-fatal).
+    glGenQueries = reinterpret_cast<GL_GENQUERIES>(glPlatformLoadProc("glGenQueries"));
+    glBeginQuery = reinterpret_cast<GL_BEGINQUERY>(glPlatformLoadProc("glBeginQuery"));
+    glEndQuery = reinterpret_cast<GL_ENDQUERY>(glPlatformLoadProc("glEndQuery"));
+    glGetQueryObjectui64v = reinterpret_cast<GL_GETQUERYOBJECTUI64V>(
+        glPlatformLoadProc("glGetQueryObjectui64v"));
+    glDeleteQueries = reinterpret_cast<GL_DELETEQUERIES>(
+        glPlatformLoadProc("glDeleteQueries"));
 
     // Compile and link shader programs
     uint32_t vs = compileShader(GL_VERTEX_SHADER, VERTEX_SHADER_SOURCE);
@@ -460,21 +525,100 @@ void GlRenderer::destroyMesh(uint32_t vao) {
     if (glDeleteVertexArrays) glDeleteVertexArrays(1, &vao);
 }
 
+uint32_t GlRenderer::uploadCompressedTexture(const std::vector<uint8_t>& fileBytes,
+                                              const vtf::VtfDecoder::CompressedView& view) {
+    if (fileBytes.empty() || view.mips.empty() || view.width <= 0 || view.height <= 0)
+        return 0;
+    if (!glGenTextures || !glCompressedTexImage2D || s_s3tcDisabled) return 0;
+
+    uint32_t internal = 0;
+    switch (view.format) {
+        case vtf::FORMAT_DXT1: internal = GL_COMPRESSED_RGBA_S3TC_DXT1_EXT; break;
+        case vtf::FORMAT_DXT3: internal = GL_COMPRESSED_RGBA_S3TC_DXT3_EXT; break;
+        case vtf::FORMAT_DXT5: internal = GL_COMPRESSED_RGBA_S3TC_DXT5_EXT; break;
+        default: return 0;
+    }
+
+    uint32_t textureId = 0;
+    glGenTextures(1, &textureId);
+    glBindTexture(GL_TEXTURE_2D, textureId);
+    if (glGetError) glGetError(); // clear sticky errors from earlier calls
+
+    // Level 0 decides success: a driver without S3TC raises GL_INVALID_FORMAT
+    // here (or glCompressedTexImage2D is null, handled above), and we delete
+    // the texture so the caller falls back to the RGBA path for this sheet.
+    const vtf::VtfDecoder::MipLevel& m0 = view.mips[0];
+    if (m0.size == 0 || m0.offset + m0.size > fileBytes.size() ||
+        fileBytes.size() < 80 /* sanity */) {
+        if (glDeleteTextures) glDeleteTextures(1, &textureId);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        return 0;
+    }
+    glCompressedTexImage2D(GL_TEXTURE_2D, 0, internal, m0.width, m0.height, 0,
+                           static_cast<int>(m0.size), fileBytes.data() + m0.offset);
+    if (glGetError && glGetError() != 0) {
+        // Driver lacks S3TC (or data is bad): remember it so the remaining
+        // sheets skip the doomed attempt and go straight to the RGBA fallback.
+        s_s3tcDisabled = true;
+        if (glDeleteTextures) glDeleteTextures(1, &textureId);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        return 0;
+    }
+
+    // Remaining levels: the file's own mip chain (no glGenerateMipmap).
+    int uploaded = 1;
+    for (size_t lvl = 1; lvl < view.mips.size(); lvl++) {
+        const auto& m = view.mips[lvl];
+        if (m.size == 0 || m.offset + m.size > fileBytes.size()) break;
+        glCompressedTexImage2D(GL_TEXTURE_2D, static_cast<int>(lvl), internal,
+                               m.width, m.height, 0,
+                               static_cast<int>(m.size), fileBytes.data() + m.offset);
+        uploaded++;
+    }
+
+    int theoryLevels = 1 + static_cast<int>(std::floor(std::log2(std::max(view.width, view.height))));
+    int maxLevel = uploaded - 1;
+    // Thin mip chain (e.g. a 256x16 sheet shipping mipCount=1): generate the
+    // rest on the driver, same as GMod does for single-mip textures.
+    if (uploaded < theoryLevels && glGenerateMipmap) {
+        glGenerateMipmap(GL_TEXTURE_2D);
+        maxLevel = theoryLevels - 1;
+    }
+
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, maxLevel);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    std::cout << "[GL] Uploaded compressed texture id=" << textureId << " "
+              << view.width << "x" << view.height << " fmt=" << view.format
+              << " mips=" << uploaded << (uploaded < theoryLevels ? " (+generated)" : "")
+              << std::endl;
+    return textureId;
+}
+
 uint32_t GlRenderer::uploadTexture(const std::vector<uint8_t>& rgbaData, int width, int height) {
     if (rgbaData.empty() || width <= 0 || height <= 0 || !glGenTextures) return 0;
 
     // Ensure the pixel buffer is large enough for width*height*4 bytes.
     size_t expected = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
-    std::vector<uint8_t> buf = rgbaData;
-    if (buf.size() < expected) {
-        buf.resize(expected, 0);
+    // Copy only when the caller's data is short of the declared dimensions:
+    // unconditionally cloning here duplicated every sheet (up to 64 MiB for a
+    // 4096x4096 atlas) just to hand glTexImage2D a contiguous buffer.
+    std::vector<uint8_t> padding;
+    const uint8_t* pixels = rgbaData.data();
+    if (rgbaData.size() < expected) {
+        padding = rgbaData;
+        padding.resize(expected, 0);
+        pixels = padding.data();
     }
 
     uint32_t textureId = 0;
     glGenTextures(1, &textureId);
     glBindTexture(GL_TEXTURE_2D, textureId);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0,
-                 GL_RGBA, GL_UNSIGNED_BYTE, buf.data());
+                 GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 
     // Set mipmap levels and generate mipmaps for better quality at distance
     int mipLevels = 1 + static_cast<int>(std::floor(std::log2(std::max(width, height))));
@@ -590,7 +734,30 @@ void GlRenderer::renderMesh(uint32_t vao, int indexCount, uint32_t textureId,
 
     // Draw
     glBindVertexArray(vao);
+    // Rasterization probe for the first draws: samples==0 means the mesh
+    // produced no fragments (culled or depth-rejected) - exactly the question
+    // "is the face mesh actually drawn?".
+    static int s_queryCount = 0;
+    uint32_t queryId = 0;
+    bool probed = glGenQueries && glBeginQuery && glEndQuery &&
+                  glGetQueryObjectui64v && glDeleteQueries && s_queryCount < 64;
+    if (probed) {
+        glGenQueries(1, &queryId);
+        glBeginQuery(GL_SAMPLES_PASSED, queryId);
+    }
     glDrawElements(GL_TRIANGLES, indexCount, GL_UNSIGNED_INT, nullptr);
+    if (probed && queryId) {
+        glEndQuery(GL_SAMPLES_PASSED);
+        uint64_t samples = 0;
+        glGetQueryObjectui64v(queryId, GL_QUERY_RESULT, &samples);
+        glDeleteQueries(1, &queryId);
+        s_queryCount++;
+        appendDiagLine("[drawQ #" + std::to_string(s_queryCount) +
+                       " vao=" + std::to_string(vao) +
+                       " idx=" + std::to_string(indexCount) +
+                       " mode=" + std::to_string(static_cast<int>(mode)) +
+                       " samples=" + std::to_string(samples));
+    }
     glBindVertexArray(0);
 
     // Diagnostic
@@ -628,6 +795,89 @@ void GlRenderer::renderMesh(uint32_t vao, int indexCount, uint32_t textureId,
 
 void GlRenderer::setCameraPosition(float x, float y, float z) {
     s_cameraPos[0] = x; s_cameraPos[1] = y; s_cameraPos[2] = z;
+}
+
+std::string GlRenderer::dumpDrawState() {
+    if (!glIsEnabled || !glGetIntegerv) return "[drawState] unavailable\n";
+    char buf[256];
+    int depthFuncVal = 0;
+    glGetIntegerv(GL_DEPTH_FUNC, &depthFuncVal);
+    uint8_t depthWrite = 1;
+    if (glGetBooleanv) glGetBooleanv(GL_DEPTH_WRITEMASK, &depthWrite);
+    std::snprintf(buf, sizeof(buf),
+                  "[drawState] cull=%s depthTest=%s blend=%s depthWrite=%s depthFunc=0x%X\n",
+                  glIsEnabled(GL_CULL_FACE) ? "ON" : "off",
+                  glIsEnabled(GL_DEPTH_TEST) ? "ON" : "off",
+                  glIsEnabled(GL_BLEND) ? "ON" : "off",
+                  depthWrite ? "on" : "OFF",
+                  static_cast<unsigned>(depthFuncVal));
+    return std::string(buf);
+}
+
+std::string GlRenderer::dumpTextureAlphaStats(uint32_t textureId, const char* tag) {
+    std::string out = std::string("[texReadback] ") + (tag ? tag : "?");
+    if (!textureId || !glBindTexture || !glGetIntegerv ||
+        !glGetTexImage || !glGetTexLevelParameteriv) {
+        out += " unavailable (tex=" + std::to_string(textureId) + ")\n";
+        return out;
+    }
+    int prevTex = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+    glBindTexture(GL_TEXTURE_2D, textureId);
+    int w = 0, h = 0;
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+    out += " tex=" + std::to_string(textureId) +
+           " " + std::to_string(w) + "x" + std::to_string(h);
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || (int64_t)w * h > 64LL * 1024 * 1024) {
+        out += " **BAD-DIMS**\n";
+        glBindTexture(GL_TEXTURE_2D, static_cast<uint32_t>(prevTex));
+        return out;
+    }
+    if (glGetError) glGetError(); // clear sticky errors before the readback
+    try {
+        std::vector<uint8_t> buf((size_t)w * h * 4);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf.data());
+        uint32_t err = glGetError ? glGetError() : 0;
+        if (err) {
+            out += " **glErr=" + std::to_string(err) + "**\n";
+        } else {
+            int step = w < h ? w : h;
+            step = step > 256 ? step / 256 : 1;
+            uint64_t n = 0, lo = 0, mid = 0, hi = 0, sum = 0;
+            uint64_t rSum = 0, gSum = 0, bSum = 0, white = 0, black = 0;
+            int aMin = 255, aMax = 0;
+            for (int y = 0; y < h; y += step) {
+                for (int x = 0; x < w; x += step) {
+                    size_t base = ((size_t)y * w + x) * 4;
+                    int r = buf[base], g = buf[base + 1], b = buf[base + 2];
+                    int a = buf[base + 3];
+                    n++; sum += a; rSum += r; gSum += g; bSum += b;
+                    if (r >= 250 && g >= 250 && b >= 250) white++;
+                    if (r <= 5 && g <= 5 && b <= 5) black++;
+                    if (a < 8) lo++; else if (a < 248) mid++; else hi++;
+                    if (a < aMin) aMin = a;
+                    if (a > aMax) aMax = a;
+                }
+            }
+            out += " samples=" + std::to_string(n) +
+                   " avgA=" + std::to_string(n ? sum / n : 0) +
+                   " a<8=" + std::to_string(n ? (lo * 100 / n) : 0) + "%" +
+                   " a8-247=" + std::to_string(n ? (mid * 100 / n) : 0) + "%" +
+                   " a>=248=" + std::to_string(n ? (hi * 100 / n) : 0) + "%" +
+                   " min=" + std::to_string(aMin) +
+                   " max=" + std::to_string(aMax) +
+                   " rgb=(" + std::to_string(n ? rSum / n : 0) + "," +
+                   std::to_string(n ? gSum / n : 0) + "," +
+                   std::to_string(n ? bSum / n : 0) + ")" +
+                   " white%=" + std::to_string(n ? (white * 100 / n) : 0) +
+                   " black%=" + std::to_string(n ? (black * 100 / n) : 0) + "\n";
+        }
+    } catch (const std::exception& e) {
+        out += std::string(" **exception: ") + e.what() + "**\n";
+    }
+    glBindTexture(GL_TEXTURE_2D, static_cast<uint32_t>(prevTex));
+    return out;
 }
 
 void GlRenderer::setPhongBoost(float boost) {

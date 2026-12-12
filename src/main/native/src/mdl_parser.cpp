@@ -208,10 +208,17 @@ MdlParser::ParsedMdl MdlParser::parse(const std::vector<uint8_t>& data) {
         int skinOff = h.skinindex;
         int totalSkinEntries = h.numskinref * h.numskinfamilies;
         result.skinTable.reserve(totalSkinEntries);
+        // mstudiotexture_t skin families are arrays of uint16 (one per
+        // numskinref), not int32. Reading 4 bytes per entry doubled the stride,
+        // so every index landed past numskinref and the material lookup in
+        // model_loader could never take its exact-match branch. Mirrors
+        // MdlParser.parseSkinTable (buf.getShort(off) & 0xFFFF, +2).
+        // NOTE: readShort() already advances an lvalue offset by 2 - do NOT
+        // add to skinOff again or the stride silently doubles to 4 bytes
+        // (values then come out 0,2,4,6... and half land out of range).
         for (int i = 0; i < totalSkinEntries; i++) {
-            if (skinOff + 4 > static_cast<int>(size)) break;
-            result.skinTable.push_back(readInt(raw, skinOff));
-            skinOff += 4;
+            if (skinOff + 2 > static_cast<int>(size)) break;
+            result.skinTable.push_back(static_cast<uint16_t>(readShort(raw, skinOff)));
         }
     }
 

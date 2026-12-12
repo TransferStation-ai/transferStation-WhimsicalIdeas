@@ -41,9 +41,8 @@ constexpr int FORMAT_RGB888_BLUESCREEN = 9;
 constexpr int FORMAT_BGR888_BLUESCREEN = 10;
 constexpr int FORMAT_ARGB8888 = 11;
 constexpr int FORMAT_BGRA8888 = 12;
-constexpr int FORMAT_DXT1 = 13;
-constexpr int FORMAT_DXT3 = 14;
-constexpr int FORMAT_DXT5 = 15;
+// FORMAT_DXT1/3/5 live in vtf_decoder.h (public: the loader's direct-upload
+// path needs them too).
 constexpr int FORMAT_BGRX8888 = 16;
 constexpr int FORMAT_BGR565 = 17;
 constexpr int FORMAT_BGRX5551 = 18;
@@ -119,17 +118,17 @@ uint32_t VtfDecoder::lerpColorDXTHalf(uint32_t c0, uint32_t c1) {
         (((b0 + b1) / 2) & 0xFF));
 }
 
-VtfDecoder::DecodedTexture VtfDecoder::decode(const std::vector<uint8_t>& data) {
-    DecodedTexture result;
+VtfDecoder::CompressedView VtfDecoder::extractCompressed(const uint8_t* data, size_t size) {
+    CompressedView view;
 
-    if (data.size() < 80) throw std::runtime_error("VTF file too small");
+    if (data == nullptr || size < 80) throw std::runtime_error("VTF file too small");
 
     int offset = 0;
     auto readInt = [&]() -> int32_t {
-        int32_t v; memcpy(&v, data.data() + offset, 4); offset += 4; return v;
+        int32_t v; memcpy(&v, data + offset, 4); offset += 4; return v;
     };
     auto readShort = [&]() -> int16_t {
-        int16_t v; memcpy(&v, data.data() + offset, 2); offset += 2; return v;
+        int16_t v; memcpy(&v, data + offset, 2); offset += 2; return v;
     };
     auto readByte = [&]() -> uint8_t {
         return data[offset++];
@@ -168,38 +167,31 @@ VtfDecoder::DecodedTexture VtfDecoder::decode(const std::vector<uint8_t>& data) 
     if (width <= 0 || width > MAX_TEXTURE_DIM || height <= 0 || height > MAX_TEXTURE_DIM)
         throw std::runtime_error("Invalid VTF dimensions");
 
-    result.width = width;
-    result.height = height;
-    result.format = imageFormat;
-    result.rgbaData.resize(static_cast<size_t>(width) * height * 4);
+    view.width = width;
+    view.height = height;
+    view.format = imageFormat;
+    view.frames = std::max(1, static_cast<int>(frames));
+    view.mipCount = mipmapCount >= 1 ? mipmapCount : 1;
 
     // Read image data starting at headerSize
     offset = headerSize;
 
-    // VTF 7.3+ stores a "resources" array between the header and the low-res
-    // thumbnail. Each resource is an 8-byte descriptor (4-byte tag + 4-byte
-    // data offset), and the data blocks they point to sit right after the
-    // descriptor array. Skip the descriptor array (and the data blocks up to
-    // the low-res thumbnail) so the thumbnail/mip skip below lands correctly.
-    // VTF 7.0-7.2 (headerSize == 80) have NO resource directory; the
-    // numResources field at offset 68 is always 0. Only 7.3+ have it, at the
-    // FIXED offset 68. Mirrors the Java VtfParser.
-    if (headerSize > 80 && static_cast<size_t>(offset + 4) <= data.size()) {
-        uint32_t numResources = readU32(data.data(), 68);
+    // VTF 7.3+ stores a "resources" descriptor array between the fixed
+    // 80-byte header and the data blocks. `headerSize` already includes that
+    // array (measured on 38/38 files in this pack: headerSize == 80 +
+    // numResources*8), so offset = headerSize above already lands on the
+    // first data block (the low-res thumbnail). Only defend against a file
+    // whose headerSize did NOT account for the array.
+    // The previous code started the descriptor scan at headerSize (past the
+    // array) and then jumped to the largest dataOffset found, which for
+    // Face_blue.vtf read 44791805 as an offset - pushing pixel reads deep
+    // into the mip chain (white/garbled textures). Mirrors VtfParser.java.
+    if (headerSize > 80 && static_cast<size_t>(offset + 4) <= size) {
+        uint32_t numResources = readU32(data, 68);
         if (numResources > 0x10000) numResources = 0;
-        if (numResources > 0) {
-            size_t descArrayEnd = static_cast<size_t>(headerSize) + numResources * 8;
-            for (uint32_t r = 0; r < numResources; r++) {
-                size_t descOff = static_cast<size_t>(headerSize) + r * 8;
-                if (descOff + 8 > data.size()) break;
-                uint32_t dataOffset = readU32(data.data(), static_cast<int>(descOff + 4));
-                if (dataOffset > descArrayEnd && dataOffset < data.size()) {
-                    descArrayEnd = dataOffset;
-                }
-            }
-            if (descArrayEnd <= data.size()) {
-                offset = static_cast<int>(descArrayEnd);
-            }
+        size_t descArrayEnd = 80 + static_cast<size_t>(numResources) * 8;
+        if (descArrayEnd > static_cast<size_t>(offset) && descArrayEnd <= size) {
+            offset = static_cast<int>(descArrayEnd);
         }
     }
 
@@ -214,32 +206,61 @@ VtfDecoder::DecodedTexture VtfDecoder::decode(const std::vector<uint8_t>& data) 
     for (int i = mipmapCount - 1; i > 0; i--) {
         int mipW = std::max(1, width >> i);
         int mipH = std::max(1, height >> i);
-        mipChainBytes += static_cast<int64_t>(computeImageDataSize(mipW, mipH, imageFormat)) * std::max(1, static_cast<int>(frames));
+        mipChainBytes += static_cast<int64_t>(computeImageDataSize(mipW, mipH, imageFormat)) * view.frames;
     }
 
     // Skip low-resolution thumbnail data if present
     if (lowResImageWidth > 0 && lowResImageHeight > 0) {
         int64_t thumbnailBytes = computeImageDataSize(lowResImageWidth, lowResImageHeight, lowResImageFormat);
-        int64_t available = static_cast<int64_t>(data.size()) - offset - mipChainBytes;
+        int64_t available = static_cast<int64_t>(size) - offset - mipChainBytes;
         if (thumbnailBytes > available) thumbnailBytes = available;
         if (thumbnailBytes > 0) offset += static_cast<int>(thumbnailBytes);
     }
 
-    // VTF stores mipmaps from smallest (mipmapCount-1) to largest (mipmap 0).
-    // For multi-frame VTFs, each mipmap level stores all frames.
-    // Skip all smaller mipmaps to reach the full-resolution image data.
-    offset += static_cast<int>(mipChainBytes);
+    // VTF stores mipmaps from smallest (mipmapCount-1) to largest (mip 0).
+    // Walk that order to assign absolute offsets; this reproduces the old
+    // `offset += mipChainBytes` result for level 0 by construction.
+    size_t pos = static_cast<size_t>(offset);
+    view.mips.resize(view.mipCount);
+    for (int lvl = view.mipCount - 1; lvl >= 0; lvl--) {
+        int mipW = std::max(1, width >> lvl);
+        int mipH = std::max(1, height >> lvl);
+        MipLevel& m = view.mips[lvl];
+        m.width = mipW;
+        m.height = mipH;
+        m.size = static_cast<size_t>(computeImageDataSize(mipW, mipH, imageFormat));
+        m.offset = pos;
+        pos += m.size * static_cast<size_t>(view.frames);
+    }
 
-    size_t dataSize = computeImageDataSize(width, height, imageFormat);
+    // Same bounds clamping decode() applied to the level-0 slice.
+    MipLevel& m0 = view.mips[0];
+    if (m0.offset > size) m0.offset = size;
+    if (m0.offset + m0.size > size) m0.size = size - m0.offset;
+    view.mip0Zlib = (m0.size > 1 && data[m0.offset] == 0x78);
 
-    if (offset > data.size()) offset = data.size();
-    if (static_cast<size_t>(offset) + dataSize > data.size())
-        dataSize = data.size() - offset;
+    return view;
+}
 
-    std::vector<uint8_t> compressedData(data.begin() + offset, data.begin() + offset + dataSize);
+VtfDecoder::DecodedTexture VtfDecoder::decode(const std::vector<uint8_t>& data) {
+    // Shared locate path: header/resource-table/thumbnail math is identical
+    // for decode() and extractCompressed() by construction.
+    CompressedView loc = extractCompressed(data.data(), data.size());
+    int width = loc.width;
+    int height = loc.height;
+    int imageFormat = loc.format;
+
+    DecodedTexture result;
+    result.width = width;
+    result.height = height;
+    result.format = imageFormat;
+    result.rgbaData.resize(static_cast<size_t>(width) * height * 4);
+
+    const MipLevel& m0 = loc.mips[0];
+    std::vector<uint8_t> compressedData(data.begin() + m0.offset, data.begin() + m0.offset + m0.size);
 
     std::vector<uint8_t> rawData;
-    if (compressedData.size() > 1 && compressedData[0] == 0x78) {
+    if (loc.mip0Zlib) {
         rawData = decompressZlib(compressedData.data(), compressedData.size());
     } else {
         rawData = std::move(compressedData);

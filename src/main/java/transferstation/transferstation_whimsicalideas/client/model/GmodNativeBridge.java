@@ -224,6 +224,8 @@ public class GmodNativeBridge {
     static native float nativeGetModelScale(long handle);
     static native String nativeGetDisplayName(long handle);
     static native void nativeClearAllCaches();
+    /** Phase-A probe: total bytes held by the native decoded-texture cache. */
+    static native long nativeGetTextureCacheBytes();
 
     // Windows-native mesh data extraction methods
     // These extract already-parsed mesh data from a native model handle,
